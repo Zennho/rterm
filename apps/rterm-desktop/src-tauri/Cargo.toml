@@ -19,6 +19,8 @@ rterm-x11.workspace = true
 rterm-sftp.workspace = true
 rterm-ssh.workspace = true
 tauri = { version = "2.13.1", features = [] }
+tauri-plugin-updater = "2.14.1"
+tauri-plugin-process = "2.4.0"
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

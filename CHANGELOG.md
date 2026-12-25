@@ -2,6 +2,22 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 规范与语义化版本控制（SemVer）。
 
+## [0.1.1] - 2026-12-25
+
+### 新增 (Added)
+- **应用内自动更新**：接入 `tauri-plugin-updater` 与 `tauri-plugin-process`，支持启动后静默检查及每 6 小时自动复查 GitHub Releases `latest.json`；发现新版本后自动在后台静默下载并执行 Minisign 签名校验。
+- **更新交互与会话保护**：新增顶栏更新状态胶囊、设置页「应用自动更新」管理卡片（版本、进度条、更新说明与自动更新开关）、`⌘K` 检查更新入口，以及包含活跃 SSH 会话断开提示的一键重启安装确认弹窗（不强行中断活跃连接）。
+- **自动签名发布流水线**：升级 `.github/workflows/release.yml` 支持推送 `v*` 标签自动注入 Minisign 签名密钥构建并生成多平台 `latest.json`；新增零依赖脚本 `scripts/generate-latest-json.mjs` 支持本机生成标准更新清单。
+
+### 优化 (Changed)
+- **全新品牌应用图标**：采用「深空曜石与冰青」设计重制 1024×1024 透明应用图标，遵循 macOS 22.45% 连续圆角比例并补齐 `.icns` / `.ico` 全平台全尺寸图标集，彻底消除旧版黑边与锯齿，同步更新 `docs/assets/logo.svg`。
+- **SSH 错误诊断与防重复连接**：为直连 TCP 添加 15 秒超时并启用 `TCP_NODELAY`，针对 macOS `No route to host (os error 65)` 输出清晰的本地网络授权排查提示，消除重复嵌套的「SSH 会话错误：」前缀；前端增加 `connectingHostId` 防重入锁与重复 Toast 去重，并延长长提示展示时间。
+
+### 修复 (Fixed)
+- **macOS 15+ 局域网连接被拦截**：新增 `apps/rterm-desktop/src-tauri/Info.plist` 声明 `NSLocalNetworkUsageDescription`，并在 `tauri.conf.json` 配置 `signingIdentity: "-"` 绑定 `dev.rterm.desktop` 身份与资源封签，解决连接局域网主机报错 `No route to host (os error 65)` 的问题。
+- **终端底部最后一行被裁切**：修复 `.xterm-mount` 内边距与 `FitAddon` 高度计算冲突，为 `.terminal-split` 补齐 `grid-template-rows: minmax(0, 1fr)`；重构 `TerminalView.ts` 为挂载后初始化并统一防抖 `refit()` 同步远端 PTY 尺寸。
+- **Ubuntu CI 构建依赖**：为 `ci.yml` 与 `release.yml` 补齐 `libdbus-1-dev`，修复 `libdbus-sys` 编译缺少 `dbus-1.pc` 的问题。
+
 ## [0.1.0] - 2026-12-25
 
 首个全功能开源预览版，覆盖 Rust 核心异步协议内核、Tauri 2 桌面客户端、交互原型与架构文档。

@@ -35,11 +35,14 @@ export function fmtTime(secs: number): string {
 export function showToast(msg: string): void {
   const stack = document.getElementById('toast-stack');
   if (!stack) return;
+  const last = stack.lastElementChild;
+  if (last && last.textContent === msg) return;
   const el = document.createElement('div');
   el.className = 'toast';
   el.textContent = msg;
   stack.appendChild(el);
-  window.setTimeout(() => el.remove(), 2600);
+  const durationMs = msg.length > 40 ? 6500 : 2800;
+  window.setTimeout(() => el.remove(), durationMs);
 }
 
 /** 根据快照绘制高清 DPR Canvas 折线图 */

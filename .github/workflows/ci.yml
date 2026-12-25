@@ -26,7 +26,7 @@ jobs:
       - name: 安装 Linux 密钥链依赖
         run: |
           sudo apt-get update
-          sudo apt-get install -y libsecret-1-dev pkg-config cmake
+          sudo apt-get install -y libsecret-1-dev libdbus-1-dev pkg-config cmake
 
       - name: 运行全部核心 crate 单元测试与端到端真协议测试
         run: cargo test -p rterm-core -p rterm-x11 -p rterm-monitor -p rterm-auth -p rterm-sftp -p rterm-ssh

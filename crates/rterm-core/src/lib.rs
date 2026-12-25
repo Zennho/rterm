@@ -118,4 +118,21 @@ mod tests {
         .unwrap();
         assert!(evt_json.contains("\"sessionId\""));
     }
+
+    #[test]
+    fn app_settings_deserializes_legacy_json_without_auto_update() {
+        let legacy_json = r#"{
+            "theme": "dark",
+            "terminalFontSize": 13.0,
+            "sftpConcurrency": 3,
+            "sftpSpeedLimitBps": 0,
+            "defaultX11Trusted": false,
+            "strictHostKey": true,
+            "agentForwardDefault": false,
+            "keepaliveSecs": 30
+        }"#;
+        let settings: AppSettings = serde_json::from_str(legacy_json).unwrap();
+        assert!(settings.auto_update);
+        assert_eq!(settings.theme, "dark");
+    }
 }

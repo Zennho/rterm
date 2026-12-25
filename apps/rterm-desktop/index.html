@@ -27,6 +27,10 @@
 
         <span class="topbar-sep"></span>
 
+        <button class="tb-btn update-pill" id="btn-app-update" style="display:none" title="应用更新状态">
+          <span class="update-dot"></span>
+          <span id="update-pill-label">更新就绪</span>
+        </button>
         <button class="tb-btn x11-pill" id="btn-x11-status" title="查看 X11 图形转发通道与诊断">
           <span class="pulse-ring"></span>
           <span id="x11-pill-label">X11 · 0</span>
@@ -162,6 +166,8 @@
   <div class="modal-backdrop" id="modal-host" role="dialog" aria-modal="true"></div>
   <!-- 弹层：握手进度与认证质询 -->
   <div class="modal-backdrop" id="modal-handshake" role="dialog" aria-modal="true"></div>
+  <!-- 弹层：应用更新安装确认 -->
+  <div class="modal-backdrop" id="modal-update" role="dialog" aria-modal="true"></div>
   <!-- 弹层：⌘K 命令面板 -->
   <div class="modal-backdrop" id="modal-cmdk" role="dialog" aria-modal="true">
     <div class="modal-dialog cmdk">

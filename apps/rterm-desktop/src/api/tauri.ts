@@ -66,7 +66,8 @@ export async function getSettings(): Promise<AppSettings> {
       defaultX11Trusted: false,
       strictHostKey: true,
       agentForwardDefault: false,
-      keepaliveSecs: 30
+      keepaliveSecs: 30,
+      autoUpdate: true
     };
   }
   return invoke<AppSettings>('get_settings');

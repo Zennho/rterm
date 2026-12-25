@@ -18,7 +18,9 @@ use tokio::sync::{Mutex, RwLock};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::handler::{ActiveX11Channel, NegotiatedAlgorithms, RemoteForwardMap, RtermSshHandler};
+use crate::handler::{
+    ActiveX11Channel, NegotiatedAlgorithms, RemoteForwardMap, RtermSshHandler, SshHandlerError,
+};
 use crate::tunnels::{ActiveTunnel, start_tunnel};
 
 /// 单个终端窗格句柄（支持同一 SSH 会话开启左右分屏多 PTY）。
@@ -295,14 +297,27 @@ impl SessionManager {
                 .await;
             client::connect_stream(cfg, tunnel_ch.into_stream(), handler)
                 .await
-                .map_err(|e| RtermError::Ssh(format!("经由跳板机握手失败：{e}")))?
+                .map_err(|e| unwrap_handler_error("经由跳板机握手失败", e))?
         } else {
             callback
                 .on_stage("tcp", &format!("正在连接 {}:{}…", host.host, host.port))
                 .await;
-            client::connect(cfg, (host.host.as_str(), host.port), handler)
+            let stream = tokio::time::timeout(
+                Duration::from_secs(15),
+                tokio::net::TcpStream::connect((host.host.as_str(), host.port)),
+            )
+            .await
+            .map_err(|_| {
+                RtermError::Ssh(format!(
+                    "连接 {}:{} 超时，请检查网络连通性与防火墙规则",
+                    host.host, host.port
+                ))
+            })?
+            .map_err(|e| format_tcp_connect_error(&host.host, host.port, &e))?;
+            let _ = stream.set_nodelay(true);
+            client::connect_stream(cfg, stream, handler)
                 .await
-                .map_err(|e| RtermError::Ssh(format!("建立 SSH 连接失败：{e}")))?
+                .map_err(|e| unwrap_handler_error("建立 SSH 会话失败", e))?
         };
 
         let auth_used =
@@ -643,4 +658,77 @@ async fn run_probe_exec(handle: &Arc<Mutex<Handle<RtermSshHandler>>>) -> RtermRe
         }
     }
     Ok(String::from_utf8_lossy(&out).into_owned())
+}
+
+/// 格式化直连 TCP 失败原因，针对常见错误提供可执行的中文排查建议。
+fn format_tcp_connect_error(host: &str, port: u16, err: &std::io::Error) -> RtermError {
+    #[cfg(target_os = "macos")]
+    {
+        if err.raw_os_error() == Some(65) || err.kind() == std::io::ErrorKind::HostUnreachable {
+            return RtermError::Ssh(format!(
+                "无法连接到 {host}:{port}（{err}）。若目标为局域网主机，请在 macOS「系统设置 → 隐私与安全性 → 本地网络」中允许 rterm 访问本地网络后重试"
+            ));
+        }
+    }
+    match err.kind() {
+        std::io::ErrorKind::ConnectionRefused => RtermError::Ssh(format!(
+            "无法连接到 {host}:{port}（连接被拒绝），请检查目标主机 SSH 服务是否启动及端口是否正确"
+        )),
+        std::io::ErrorKind::TimedOut => RtermError::Ssh(format!(
+            "连接 {host}:{port} 超时，请检查网络连通性与防火墙规则"
+        )),
+        _ => RtermError::Ssh(format!("无法连接到 {host}:{port}：{err}")),
+    }
+}
+
+/// 展开 `SshHandlerError` 内部错误，避免重复嵌套「SSH 会话错误：」前缀。
+fn unwrap_handler_error(context: &str, err: SshHandlerError) -> RtermError {
+    match err.0 {
+        RtermError::Ssh(inner) => RtermError::Ssh(format!("{context}：{inner}")),
+        e @ (RtermError::HostKey(_) | RtermError::Auth(_) | RtermError::Cancelled) => e,
+        other => RtermError::Ssh(format!("{context}：{other}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unwrap_handler_error_avoids_duplicate_ssh_prefix() {
+        let wrapped = SshHandlerError(RtermError::Ssh("handshake failed".to_owned()));
+        let unwrapped = unwrap_handler_error("建立 SSH 会话失败", wrapped);
+        let msg = unwrapped.to_string();
+        assert_eq!(msg.matches("SSH 会话错误").count(), 1);
+        assert!(msg.contains("建立 SSH 会话失败：handshake failed"));
+    }
+
+    #[test]
+    fn unwrap_handler_error_passthrough_auth_and_hostkey() {
+        let auth_err = SshHandlerError(RtermError::Auth("密码错误".to_owned()));
+        assert!(matches!(
+            unwrap_handler_error("建立 SSH 会话失败", auth_err),
+            RtermError::Auth(_)
+        ));
+        let hostkey_err = SshHandlerError(RtermError::HostKey("指纹变更".to_owned()));
+        assert!(matches!(
+            unwrap_handler_error("建立 SSH 会话失败", hostkey_err),
+            RtermError::HostKey(_)
+        ));
+    }
+
+    #[test]
+    fn format_tcp_connect_error_formats_refused_and_macos_host_unreachable() {
+        let refused = std::io::Error::from(std::io::ErrorKind::ConnectionRefused);
+        let refused_msg = format_tcp_connect_error("127.0.0.1", 22, &refused).to_string();
+        assert!(refused_msg.contains("连接被拒绝"));
+
+        #[cfg(target_os = "macos")]
+        {
+            let ehostunreach = std::io::Error::from_raw_os_error(65);
+            let msg = format_tcp_connect_error("192.0.2.1", 22, &ehostunreach).to_string();
+            assert!(msg.contains("本地网络"));
+            assert!(msg.contains("系统设置 → 隐私与安全性 → 本地网络"));
+        }
+    }
 }

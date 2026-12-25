@@ -23,6 +23,7 @@ import { renderSettingsView } from './components/SettingsView';
 import { SftpPanel } from './components/SftpPanel';
 import { createManagedTerminal, type ManagedTerminal } from './components/TerminalView';
 import { renderTunnelsView } from './components/TunnelsView';
+import { UpdateManager, type UpdateState } from './components/UpdateManager';
 import { renderVaultView } from './components/VaultView';
 import { esc, showToast } from './utils';
 
@@ -51,12 +52,14 @@ class RtermApp {
     defaultX11Trusted: false,
     strictHostKey: true,
     agentForwardDefault: false,
-    keepaliveSecs: 30
+    keepaliveSecs: 30,
+    autoUpdate: true
   };
   private hostFilter = 'all';
   private hostQuery = '';
   private sessions = new Map<string, ActiveSessionTab>();
   private activeSessionId: string | null = null;
+  private connectingHostId: string | null = null;
   private sftpOpen = true;
   private monitorOpen = true;
   private x11ActiveCount = 0;
@@ -65,6 +68,8 @@ class RtermApp {
   private sftp: SftpPanel;
   private hostModal: HostModal;
   private handshakeModal: HandshakeModal;
+  private updater: UpdateManager;
+  private unlistenSettingsUpdate: (() => void) | null = null;
 
   constructor() {
     this.monitor = new MonitorPanel(document.getElementById('monitor-panel')!);
@@ -96,6 +101,8 @@ class RtermApp {
       }
     );
     this.handshakeModal = new HandshakeModal(document.getElementById('modal-handshake')!);
+    this.updater = new UpdateManager();
+    this.updater.subscribe((state) => this.updateTopbarUpdatePill(state));
 
     this.bindEvents();
     // 首帧立即渲染工作台骨架，避免异步 IPC 未返回或异常导致白板
@@ -154,6 +161,77 @@ class RtermApp {
     this.renderTabs();
     this.renderTerminals();
     this.updateStatusbar();
+
+    await this.updater.init();
+    this.updater.startAutoCheckSchedule(() => this.settings.autoUpdate);
+  }
+
+  private updateTopbarUpdatePill(state: UpdateState): void {
+    const pill = document.getElementById('btn-app-update');
+    const label = document.getElementById('update-pill-label');
+    if (!pill || !label) return;
+
+    pill.classList.remove('downloading', 'ready');
+    if (state.status === 'downloading' && state.latestVersion) {
+      pill.style.display = 'inline-flex';
+      pill.classList.add('downloading');
+      label.textContent = `↓ v${state.latestVersion} · ${state.percent}%`;
+    } else if (state.status === 'ready' && state.latestVersion) {
+      pill.style.display = 'inline-flex';
+      pill.classList.add('ready');
+      label.textContent = `↑ 更新 v${state.latestVersion}`;
+    } else if (state.status === 'available' && state.latestVersion) {
+      pill.style.display = 'inline-flex';
+      label.textContent = `发现 v${state.latestVersion}`;
+    } else if (state.status === 'installing') {
+      pill.style.display = 'inline-flex';
+      pill.classList.add('downloading');
+      label.textContent = '正在重启升级…';
+    } else {
+      pill.style.display = 'none';
+    }
+  }
+
+  private openUpdateModal(): void {
+    const bd = document.getElementById('modal-update');
+    if (!bd) return;
+    const state = this.updater.getState();
+    if (!state.latestVersion) return;
+
+    const activeCount = this.sessions.size;
+    bd.innerHTML = `
+      <div class="modal-dialog" style="max-width:460px">
+        <div class="modal-header">
+          <div class="modal-title">安装新版本 v${esc(state.latestVersion)}</div>
+          <button class="modal-close" id="btn-update-modal-close">×</button>
+        </div>
+        <div class="modal-body">
+          <div style="font-size:12.5px;color:var(--color-text-secondary)">
+            当前版本 <span class="mono">v${esc(state.currentVersion)}</span> → 新版本
+            <span class="mono" style="color:var(--color-success);font-weight:600">v${esc(state.latestVersion)}</span>
+            已完成后台下载与 Minisign 签名校验。
+          </div>
+          ${state.notes ? `<div class="update-notes">${esc(state.notes)}</div>` : ''}
+          ${
+            activeCount > 0
+              ? `<div class="update-warn-box">当前有 ${activeCount} 个活跃 SSH 会话，重启升级将会断开这些连接。</div>`
+              : ''
+          }
+        </div>
+        <div class="modal-footer">
+          <button class="btn" id="btn-update-later">稍后</button>
+          <button class="btn primary" id="btn-update-confirm">立即安装并重启</button>
+        </div>
+      </div>`;
+    bd.classList.add('open');
+
+    const close = () => bd.classList.remove('open');
+    bd.querySelector('#btn-update-modal-close')?.addEventListener('click', close);
+    bd.querySelector('#btn-update-later')?.addEventListener('click', close);
+    bd.querySelector('#btn-update-confirm')?.addEventListener('click', () => {
+      close();
+      void this.updater.installAndRelaunch();
+    });
   }
 
   private applySettingsVisuals(): void {
@@ -167,10 +245,10 @@ class RtermApp {
     }
     this.sessions.forEach((tab) => {
       tab.mainTerm.term.options.fontSize = this.settings.terminalFontSize;
-      tab.mainTerm.fit.fit();
+      tab.mainTerm.refit(true);
       if (tab.splitTerm) {
         tab.splitTerm.term.options.fontSize = this.settings.terminalFontSize;
-        tab.splitTerm.fit.fit();
+        tab.splitTerm.refit(true);
       }
     });
     this.monitor.redrawCharts();
@@ -220,20 +298,31 @@ class RtermApp {
     const sb = document.getElementById('host-sidebar');
     if (sb) sb.style.display = view === 'workspace' ? 'flex' : 'none';
 
+    if (view !== 'settings' && this.unlistenSettingsUpdate) {
+      this.unlistenSettingsUpdate();
+      this.unlistenSettingsUpdate = null;
+    }
     if (view === 'vault') void renderVaultView(document.getElementById('vault-content')!);
     if (view === 'tunnels') void renderTunnelsView(document.getElementById('tunnels-content')!, this.hosts, () => this.updateX11Badge());
     if (view === 'settings') {
-      renderSettingsView(document.getElementById('settings-content')!, this.settings, (next) => {
-        this.settings = next;
-        this.applySettingsVisuals();
-      });
+      this.unlistenSettingsUpdate?.();
+      this.unlistenSettingsUpdate = renderSettingsView(
+        document.getElementById('settings-content')!,
+        this.settings,
+        this.updater,
+        (next) => {
+          this.settings = next;
+          this.applySettingsVisuals();
+        },
+        () => this.openUpdateModal()
+      );
     }
     if (view === 'workspace') {
       window.requestAnimationFrame(() => {
         this.monitor.redrawCharts();
         const tab = this.activeSessionId ? this.sessions.get(this.activeSessionId) : null;
-        tab?.mainTerm.fit.fit();
-        tab?.splitTerm?.fit.fit();
+        tab?.mainTerm.refit();
+        tab?.splitTerm?.refit();
       });
     }
   }
@@ -332,6 +421,10 @@ class RtermApp {
       showToast('当前为浏览器预览模式，请通过 Tauri 原生窗口连接真实 SSH 主机');
       return;
     }
+    if (this.connectingHostId !== null) {
+      return;
+    }
+    this.connectingHostId = host.id;
 
     let currentSessionId = '';
     // 缓冲 connectSession 返回前就到达的 MOTD 与首个 Shell 提示符字节
@@ -378,6 +471,8 @@ class RtermApp {
     } catch (e) {
       this.handshakeModal.close();
       showToast(`连接失败：${String(e)}`);
+    } finally {
+      this.connectingHostId = null;
     }
   }
 
@@ -468,7 +563,7 @@ class RtermApp {
     }
 
     split.classList.toggle('is-split', !!tab.splitTerm);
-    const makePane = (term: ManagedTerminal, label: string, closable: boolean) => {
+    const makePane = (label: string, closable: boolean) => {
       const pane = document.createElement('div');
       pane.className = 'term-pane';
       const head = document.createElement('div');
@@ -482,22 +577,24 @@ class RtermApp {
         <div class="term-header-right">
           ${closable ? `<button class="tab-close" id="btn-close-split-pane" style="color:#a9b6ca">×</button>` : ''}
         </div>`;
+      const body = document.createElement('div');
+      body.className = 'term-body';
       pane.appendChild(head);
-      pane.appendChild(term.container);
+      pane.appendChild(body);
       if (closable) {
         head.querySelector('#btn-close-split-pane')?.addEventListener('click', () => void this.toggleSplit());
       }
-      return pane;
+      return { pane, body };
     };
 
-    split.appendChild(makePane(tab.mainTerm, 'PTY-1', false));
+    const mainPane = makePane('PTY-1', false);
+    split.appendChild(mainPane.pane);
+    tab.mainTerm.mount(mainPane.body);
     if (tab.splitTerm) {
-      split.appendChild(makePane(tab.splitTerm, 'PTY-2', true));
+      const splitPane = makePane('PTY-2', true);
+      split.appendChild(splitPane.pane);
+      tab.splitTerm.mount(splitPane.body);
     }
-    window.requestAnimationFrame(() => {
-      tab.mainTerm.fit.fit();
-      tab.splitTerm?.fit.fit();
-    });
   }
 
   private async toggleSplit(): Promise<void> {
@@ -568,6 +665,11 @@ class RtermApp {
       { label: '打开密钥与凭据库 (Vault)', tag: '视图', run: () => this.setView('vault') },
       { label: '打开 X11 与端口转发', tag: '视图', run: () => this.setView('tunnels') },
       {
+        label: '检查应用更新',
+        tag: '系统',
+        run: () => void this.updater.checkForUpdate({ silent: false, autoDownload: true })
+      },
+      {
         label: '切换深色 / 浅色主题',
         tag: '外观',
         run: () => {
@@ -596,6 +698,16 @@ class RtermApp {
     document.getElementById('btn-sidebar-add')?.addEventListener('click', () => this.hostModal.open(null, this.hosts));
     document.getElementById('btn-cmdk')?.addEventListener('click', () => this.openCmdK());
     document.getElementById('cmdk-input')?.addEventListener('input', (e) => this.renderCmdKList((e.target as HTMLInputElement).value));
+    document.getElementById('btn-app-update')?.addEventListener('click', () => {
+      const state = this.updater.getState();
+      if (state.status === 'ready') {
+        this.openUpdateModal();
+      } else if (state.status === 'available') {
+        void this.updater.downloadPending({ silent: false });
+      } else if (state.status === 'downloading') {
+        this.setView('settings');
+      }
+    });
     document.getElementById('btn-x11-status')?.addEventListener('click', () => this.setView('tunnels'));
     document.getElementById('sb-x11')?.addEventListener('click', () => this.setView('tunnels'));
     document.getElementById('btn-toggle-split')?.addEventListener('click', () => void this.toggleSplit());
@@ -603,11 +715,27 @@ class RtermApp {
       this.sftpOpen = !this.sftpOpen;
       this.sftp.setVisible(this.sftpOpen);
       document.getElementById('btn-toggle-sftp')?.classList.toggle('active', this.sftpOpen);
+      window.requestAnimationFrame(() => {
+        const tab = this.activeSessionId ? this.sessions.get(this.activeSessionId) : null;
+        tab?.mainTerm.refit();
+        tab?.splitTerm?.refit();
+      });
+    });
+    document.getElementById('sftp-drawer')?.addEventListener('transitionend', (e) => {
+      if ((e as TransitionEvent).propertyName !== 'height') return;
+      const tab = this.activeSessionId ? this.sessions.get(this.activeSessionId) : null;
+      tab?.mainTerm.refit();
+      tab?.splitTerm?.refit();
     });
     document.getElementById('btn-toggle-monitor')?.addEventListener('click', () => {
       this.monitorOpen = !this.monitorOpen;
       this.monitor.setVisible(this.monitorOpen);
       document.getElementById('btn-toggle-monitor')?.classList.toggle('active', this.monitorOpen);
+      window.requestAnimationFrame(() => {
+        const tab = this.activeSessionId ? this.sessions.get(this.activeSessionId) : null;
+        tab?.mainTerm.refit();
+        tab?.splitTerm?.refit();
+      });
     });
     document.getElementById('btn-toggle-theme')?.addEventListener('click', () => {
       this.settings.theme = this.settings.theme === 'dark' ? 'light' : 'dark';
@@ -625,6 +753,9 @@ class RtermApp {
         this.renderHosts();
       });
     });
+    document.getElementById('modal-update')?.addEventListener('click', (e) => {
+      if (e.target === e.currentTarget) (e.currentTarget as HTMLElement).classList.remove('open');
+    });
     document.getElementById('modal-cmdk')?.addEventListener('click', (e) => {
       if (e.target === e.currentTarget) (e.currentTarget as HTMLElement).classList.remove('open');
     });
@@ -634,6 +765,7 @@ class RtermApp {
         this.openCmdK();
       } else if (e.key === 'Escape') {
         document.getElementById('modal-cmdk')?.classList.remove('open');
+        document.getElementById('modal-update')?.classList.remove('open');
       }
     });
     window.addEventListener('resize', () => this.monitor.redrawCharts());

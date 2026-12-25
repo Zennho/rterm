@@ -1,29 +1,29 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" role="img" aria-label="rterm logo">
   <defs>
-    <linearGradient id="rt-bg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#192130" />
-      <stop offset="100%" stop-color="#0b0f16" />
+    <linearGradient id="rt-obsidian" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#1b2534" />
+      <stop offset="100%" stop-color="#0d121a" />
     </linearGradient>
-    <linearGradient id="rt-accent" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#4de0db" />
-      <stop offset="55%" stop-color="#38bdf8" />
-      <stop offset="100%" stop-color="#608cff" />
+    <linearGradient id="rt-rim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="rgba(255,255,255,0.22)" />
+      <stop offset="100%" stop-color="rgba(255,255,255,0.06)" />
     </linearGradient>
-    <filter id="rt-glow" x="-20%" y="-20%" width="140%" height="140%">
-      <feDropShadow dx="0" dy="4" stdDeviation="6" flood-color="#38bdf8" flood-opacity="0.24" />
+    <linearGradient id="rt-cyan" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#4ee6df" />
+      <stop offset="100%" stop-color="#38bdf8" />
+    </linearGradient>
+    <filter id="rt-soft-glow" x="-25%" y="-25%" width="150%" height="150%">
+      <feDropShadow dx="0" dy="3" stdDeviation="5" flood-color="#38bdf8" flood-opacity="0.32" />
     </filter>
   </defs>
 
-  <!-- 外层精密石墨圆角底座 -->
-  <rect x="6" y="6" width="116" height="116" rx="28" fill="url(#rt-bg)" stroke="rgba(255,255,255,0.12)" stroke-width="2" />
-  <!-- 顶部细微高光边 -->
-  <path d="M34 8h60" stroke="rgba(255,255,255,0.18)" stroke-width="1.5" stroke-linecap="round" />
+  <!-- 深空曜石 22.45% 连续圆角主体（无外圈黑边） -->
+  <rect x="4" y="4" width="120" height="120" rx="27" fill="url(#rt-obsidian)" />
+  <rect x="4.75" y="4.75" width="118.5" height="118.5" rx="26.25" fill="none" stroke="url(#rt-rim)" stroke-width="1.5" />
 
-  <!-- 内嵌终端提示符徽记 -->
-  <rect x="18" y="18" width="92" height="92" rx="20" fill="url(#rt-accent)" filter="url(#rt-glow)" />
-  <rect x="20" y="20" width="88" height="88" rx="18" fill="none" stroke="rgba(255,255,255,0.28)" stroke-width="1.5" />
-
-  <!-- >_ 核心符号 -->
-  <path d="M39 47L61 64L39 81" fill="none" stroke="#08141a" stroke-width="9.5" stroke-linecap="round" stroke-linejoin="round" />
-  <line x1="65" y1="81" x2="90" y2="81" stroke="#08141a" stroke-width="9.5" stroke-linecap="round" />
+  <!-- 冰青渐变 >_ 终端提示符 -->
+  <g filter="url(#rt-soft-glow)">
+    <path d="M35 42L60 64L35 86" fill="none" stroke="url(#rt-cyan)" stroke-width="12" stroke-linecap="round" stroke-linejoin="round" />
+    <line x1="65" y1="86" x2="96" y2="86" stroke="#38bdf8" stroke-width="12" stroke-linecap="round" />
+  </g>
 </svg>

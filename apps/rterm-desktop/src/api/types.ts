@@ -205,6 +205,7 @@ export interface AppSettings {
   strictHostKey: boolean;
   agentForwardDefault: boolean;
   keepaliveSecs: number;
+  autoUpdate: boolean;
 }
 
 export interface RuntimeEnvInfo {

@@ -3,5 +3,10 @@
   "identifier": "default",
   "description": "rterm 主窗口最小权限能力集",
   "windows": ["main"],
-  "permissions": ["core:default", "core:event:default"]
+  "permissions": [
+    "core:default",
+    "core:event:default",
+    "updater:default",
+    "process:default"
+  ]
 }

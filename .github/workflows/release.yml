@@ -1,15 +1,21 @@
 name: Release Build
 
 on:
+  push:
+    tags:
+      - "v*"
   workflow_dispatch:
     inputs:
       tag:
-        description: "目标 Release 标签（例如 v0.1.0）"
+        description: "目标 Release 标签（例如 v0.1.1）"
         required: true
         type: string
 
 permissions:
   contents: write
+
+env:
+  TAG_NAME: ${{ github.event.inputs.tag || github.ref_name }}
 
 jobs:
   build-tauri:
@@ -35,7 +41,7 @@ jobs:
       - name: 检出代码
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.tag }}
+          ref: ${{ env.TAG_NAME }}
 
       - name: 安装 Linux 构建依赖
         if: runner.os == 'Linux'
@@ -43,7 +49,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y \
             libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf \
-            libsecret-1-dev libxdo-dev libssl-dev cmake pkg-config
+            libsecret-1-dev libdbus-1-dev libxdo-dev libssl-dev cmake pkg-config
 
       - name: 安装 Rust 工具链
         uses: dtolnay/rust-toolchain@stable
@@ -64,12 +70,16 @@ jobs:
         working-directory: apps/rterm-desktop
         run: npm ci
 
-      - name: 构建并上传安装包至 Release
+      - name: 构建签名更新包并上传至 Release
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
           projectPath: apps/rterm-desktop
-          tagName: ${{ inputs.tag }}
-          releaseName: "rterm ${{ inputs.tag }}"
+          tagName: ${{ env.TAG_NAME }}
+          releaseName: "rterm ${{ env.TAG_NAME }}"
+          releaseDraft: false
+          prerelease: false
           args: ${{ matrix.args }}

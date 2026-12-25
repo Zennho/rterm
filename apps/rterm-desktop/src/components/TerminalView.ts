@@ -8,6 +8,8 @@ export interface ManagedTerminal {
   fit: FitAddon;
   container: HTMLDivElement;
   observer: ResizeObserver;
+  mount: (host: HTMLElement) => void;
+  refit: (forceNotify?: boolean) => void;
   dispose: () => void;
 }
 
@@ -43,16 +45,41 @@ export function createManagedTerminal(options: {
 
   const fit = new FitAddon();
   term.loadAddon(fit);
-  term.open(container);
 
-  // 尝试启用 WebGL GPU 加速渲染，失败则自动回退 Canvas/DOM
-  try {
-    const webgl = new WebglAddon();
-    webgl.onContextLoss(() => webgl.dispose());
-    term.loadAddon(webgl);
-  } catch {
-    // 无 WebGL 上下文时静默回退
-  }
+  let opened = false;
+  let disposed = false;
+  let lastCols = 0;
+  let lastRows = 0;
+  let rafId = 0;
+  let pendingForce = false;
+
+  const refit = (forceNotify = false): void => {
+    if (disposed || !opened || !container.isConnected) return;
+    try {
+      if (container.clientWidth > 40 && container.clientHeight > 40) {
+        fit.fit();
+        if (forceNotify || term.cols !== lastCols || term.rows !== lastRows) {
+          lastCols = term.cols;
+          lastRows = term.rows;
+          options.onResize(term.cols, term.rows);
+        }
+      }
+    } catch {
+      // 忽略隐藏状态或尚未完成布局时的 fit 异常
+    }
+  };
+
+  const scheduleRefit = (forceNotify = false): void => {
+    if (disposed) return;
+    if (forceNotify) pendingForce = true;
+    if (rafId !== 0) return;
+    rafId = window.requestAnimationFrame(() => {
+      rafId = 0;
+      const force = pendingForce;
+      pendingForce = false;
+      refit(force);
+    });
+  };
 
   const encoder = new TextEncoder();
   const dataSub = term.onData((text) => {
@@ -60,23 +87,49 @@ export function createManagedTerminal(options: {
   });
 
   const observer = new ResizeObserver(() => {
-    try {
-      if (container.clientWidth > 40 && container.clientHeight > 40) {
-        fit.fit();
-        options.onResize(term.cols, term.rows);
-      }
-    } catch {
-      // 忽略隐藏状态下的 fit 异常
-    }
+    scheduleRefit();
   });
-  observer.observe(container);
+
+  const mount = (host: HTMLElement): void => {
+    if (disposed) return;
+    if (container.parentElement !== host) {
+      host.appendChild(container);
+    }
+    if (!opened) {
+      term.open(container);
+      // 尝试启用 WebGL GPU 加速渲染，失败则自动回退 Canvas/DOM
+      try {
+        const webgl = new WebglAddon();
+        webgl.onContextLoss(() => webgl.dispose());
+        term.loadAddon(webgl);
+      } catch {
+        // 无 WebGL 上下文时静默回退
+      }
+      opened = true;
+      observer.observe(container);
+      // 字体就绪后补一次重新测量，避免初始字高偏差
+      if (document.fonts?.ready) {
+        void document.fonts.ready.then(() => {
+          scheduleRefit();
+        });
+      }
+    }
+    scheduleRefit(true);
+  };
 
   return {
     term,
     fit,
     container,
     observer,
+    mount,
+    refit,
     dispose: () => {
+      disposed = true;
+      if (rafId !== 0) {
+        window.cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
       observer.disconnect();
       dataSub.dispose();
       term.dispose();

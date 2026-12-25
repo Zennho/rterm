@@ -361,6 +361,10 @@ pub struct KnownHostRecord {
     pub hashed: bool,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// 全局应用设置。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -373,6 +377,9 @@ pub struct AppSettings {
     pub strict_host_key: bool,
     pub agent_forward_default: bool,
     pub keepalive_secs: u64,
+    /// 启动时自动检查 GitHub 新版本并在后台静默下载更新。
+    #[serde(default = "default_true")]
+    pub auto_update: bool,
 }
 
 impl Default for AppSettings {
@@ -386,6 +393,7 @@ impl Default for AppSettings {
             strict_host_key: true,
             agent_forward_default: false,
             keepalive_secs: 30,
+            auto_update: true,
         }
     }
 }

@@ -334,6 +334,89 @@ button {
 .tb-btn.x11-pill.pulsing .pulse-ring {
   animation: x11Pulse 1.6s ease-out infinite;
 }
+/* 自动更新状态胶囊与设置页进度样式 */
+.tb-btn.update-pill {
+  background: var(--color-primary-soft);
+  color: var(--color-primary);
+  border-color: color-mix(in oklch, var(--color-primary) 34%, transparent);
+}
+.tb-btn.update-pill:hover {
+  filter: brightness(1.08);
+}
+.tb-btn.update-pill.ready {
+  background: var(--color-success-soft);
+  color: var(--color-success);
+  border-color: color-mix(in oklch, var(--color-success) 38%, transparent);
+}
+.tb-btn.update-pill.downloading .update-dot {
+  animation: updatePulse 1.4s ease-out infinite;
+}
+.update-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  display: inline-block;
+  flex-shrink: 0;
+}
+@keyframes updatePulse {
+  0% { box-shadow: 0 0 0 0 color-mix(in oklch, var(--color-primary) 65%, transparent); }
+  70% { box-shadow: 0 0 0 5px transparent; }
+  100% { box-shadow: 0 0 0 0 transparent; }
+}
+.update-progress-wrap {
+  margin: 10px 0 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.update-progress-track {
+  height: 6px;
+  border-radius: var(--radius-full);
+  background: var(--color-surface-3);
+  overflow: hidden;
+}
+.update-progress-fill {
+  height: 100%;
+  border-radius: var(--radius-full);
+  background: var(--color-primary);
+  transition: width 160ms linear;
+}
+.update-progress-meta {
+  display: flex;
+  justify-content: space-between;
+  font-size: 11px;
+  color: var(--color-muted);
+}
+.update-notes {
+  margin-top: 8px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--color-line);
+  background: var(--color-bg);
+  font-size: var(--text-xs);
+  color: var(--color-text-secondary);
+  white-space: pre-wrap;
+  max-height: 180px;
+  overflow-y: auto;
+  line-height: 1.55;
+  user-select: text;
+}
+.update-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.update-warn-box {
+  margin-top: 10px;
+  padding: 9px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid color-mix(in oklch, var(--color-warning) 36%, transparent);
+  background: var(--color-warning-soft);
+  color: var(--color-warning);
+  font-size: var(--text-xs);
+}
 .pulse-ring {
   width: 6px;
   height: 6px;
@@ -807,6 +890,7 @@ button {
   min-width: 0;
   display: grid;
   grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
   overflow: hidden;
 }
 .terminal-split.is-split {
@@ -1967,18 +2051,32 @@ button {
   white-space: nowrap;
 }
 
-/* xterm.js 容器与空状态补充样式 */
+/* xterm.js 容器与空状态补充样式：由外层 .term-body 承担留白，确保 FitAddon 读取的父级高度无内边距偏差 */
+.term-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  overflow: hidden;
+  padding: 6px 8px 8px;
+  background: var(--color-terminal-bg);
+}
 .xterm-mount {
   flex: 1 1 auto;
   min-height: 0;
   min-width: 0;
   width: 100%;
+  height: 100%;
+  padding: 0;
+  margin: 0;
+  border: 0;
   overflow: hidden;
-  padding: 6px 8px;
   background: var(--color-terminal-bg);
 }
 .xterm-mount .xterm {
+  width: 100%;
   height: 100%;
+  padding: 0;
 }
 .empty-state {
   flex: 1 1 auto;
