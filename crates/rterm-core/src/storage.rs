@@ -23,6 +23,7 @@ pub struct PersistedState {
 
 /// 基于「临时文件 + rename」原子写入的配置存储。
 pub struct ConfigStore {
+    base_dir: PathBuf,
     path: PathBuf,
     vault_dir: PathBuf,
     state: RwLock<PersistedState>,
@@ -51,10 +52,16 @@ impl ConfigStore {
             PersistedState::default()
         };
         Ok(Self {
+            base_dir: dir,
             path,
             vault_dir,
             state: RwLock::new(loaded),
         })
+    }
+
+    /// 返回配置根目录路径。
+    pub fn base_dir(&self) -> &Path {
+        &self.base_dir
     }
 
     /// 返回本地加密私钥托管目录路径。

@@ -182,7 +182,7 @@ rterm/
 
 前往 [GitHub Releases](https://github.com/Zennho/rterm/releases/latest) 下载对应平台安装包：
 
-- **macOS (Apple Silicon `aarch64`)**：下载 `rterm_0.1.2_aarch64.dmg` 打开并拖入 `Applications`。
+- **macOS (Apple Silicon `aarch64`)**：下载 `rterm_0.1.3_aarch64.dmg` 打开并拖入 `Applications`。
 - **应用内自动更新**：从 `v0.1.1` 起内置基于 GitHub Releases（`latest.json` + Minisign 签名校验）的自动检查与后台静默下载，下载就绪后点击顶栏胶囊即可重启升级。
 - **SHA256 校验**：
   ```bash

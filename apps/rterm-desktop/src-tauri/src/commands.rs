@@ -9,9 +9,9 @@ use rterm_auth::{
 };
 use rterm_core::{
     AppSettings, AuthChallenge, ChallengeAnswer, ConflictPolicy, HostConfig, HostKeyVerdict,
-    HostMetricsSnapshot, KnownHostRecord, RtermError, RtermResult, RuntimeEnvInfo, SessionEvent,
-    SessionInfo, SftpEntry, TransferProgress, TunnelRule, VaultKeyMeta, X11ChannelStats,
-    X11ProbeResult,
+    HostMetricsSnapshot, KnownHostRecord, RtermError, RtermResult, RuntimeEnvInfo, SecretString,
+    SessionEvent, SessionInfo, SftpEntry, TransferProgress, TunnelRule, VaultKeyMeta,
+    X11ChannelStats, X11ProbeResult, host_password_credential_key,
 };
 use rterm_sftp::list_local_dir;
 use rterm_x11::probe_local_x_servers;
@@ -127,7 +127,58 @@ pub fn save_host(state: State<'_, AppState>, host: HostConfig) -> RtermResult<Ho
 
 #[tauri::command]
 pub fn delete_host(state: State<'_, AppState>, host_id: String) -> RtermResult<()> {
-    state.config.delete_host(&host_id)
+    let target_key = state
+        .config
+        .get_host(&host_id)?
+        .map(|h| host_password_credential_key(&h));
+    state.config.delete_host(&host_id)?;
+    if let Some(key) = target_key {
+        let still_used = state
+            .config
+            .list_hosts()?
+            .iter()
+            .any(|h| host_password_credential_key(h) == key);
+        if !still_used {
+            let _ = state.secrets.delete_secret(&key);
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn host_has_saved_password(state: State<'_, AppState>, host_id: String) -> RtermResult<bool> {
+    let Some(host) = state.config.get_host(&host_id)? else {
+        return Ok(false);
+    };
+    let key = host_password_credential_key(&host);
+    state.secrets.has_secret(&key)
+}
+
+#[tauri::command]
+pub fn host_set_password(
+    state: State<'_, AppState>,
+    host_id: String,
+    password: String,
+) -> RtermResult<()> {
+    if password.is_empty() {
+        return Err(RtermError::InvalidInput("登录密码不能为空".to_owned()));
+    }
+    let host = state
+        .config
+        .get_host(&host_id)?
+        .ok_or_else(|| RtermError::NotFound(format!("未找到主机配置：{host_id}")))?;
+    let key = host_password_credential_key(&host);
+    let secret = SecretString::new(password);
+    state.secrets.set_secret(&key, &secret)
+}
+
+#[tauri::command]
+pub fn host_clear_password(state: State<'_, AppState>, host_id: String) -> RtermResult<()> {
+    if let Some(host) = state.config.get_host(&host_id)? {
+        let key = host_password_credential_key(&host);
+        state.secrets.delete_secret(&key)?;
+    }
+    Ok(())
 }
 
 #[tauri::command]

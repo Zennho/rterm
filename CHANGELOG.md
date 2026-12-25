@@ -2,6 +2,17 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 规范与语义化版本控制（SemVer）。
 
+## [0.1.3] - 2026-12-25
+
+### 新增与优化 (Added & Changed)
+- **本地 AES-256-GCM 加密凭据库**：桌面端切换至保存在软件自有配置目录下的 `FileSecretStore`（`credentials.key` 与 `credentials.enc`，Unix 权限强制 `0600`、`Zeroizing` 擦除敏感内存与原子落盘），不再调用 macOS Keychain 等系统钥匙串，彻底免除每次连接弹出系统密码授权框。
+- **统一凭据键名与回归测试**：新增 `password_credential_key` / `host_password_credential_key` / `passphrase_credential_key` 统一键名函数，并补充 `rterm-core` 单元测试（覆盖加解密、防篡改与 `0600` 权限校验）及真协议端到端测试 `e2e_file_secret_store_remembers_password_across_restarts`。
+
+### 修复与体验改进 (Fixed)
+- **认证回退与凭据生命周期管理**：已保存密码失效时明确提示重新输入；不勾选保存时自动清理失效凭据；删除主机时按引用计数安全回收本地凭据；启动时若本地凭据文件损坏或密钥缺失，自动备份为 `*.corrupt.<时间戳>` 并重建（不回退系统钥匙串）。
+- **主机密码管理界面**：主机编辑抽屉新增可选密码输入框、「已记住密码」状态徽标及「清除已保存密码」按钮，握手弹窗复选框同步更新为本地加密存储说明。
+- **SFTP 文件列表点击跳回顶部**：重构 SftpPanel 为骨架复用、按栏局部更新与事件委托，点击文件时原地切换选中态而不再重建列表 DOM，彻底消除滚动条跳顶及双击进目录被打断的问题，同时在同目录刷新或展开/还原面板时独立保留左右两栏滚动位置。
+
 ## [0.1.2] - 2026-12-25
 
 ### 修复 (Fixed)

@@ -80,7 +80,7 @@ export class HandshakeModal {
           <strong style="font-size:12.5px">${esc(ch.reason)} (${esc(ch.username)}@${esc(ch.host)})</strong>
           <input class="input" id="ch-secret" type="password" placeholder="输入 SSH 登录密码" autofocus />
           <label style="font-size:11px;color:var(--color-muted);display:flex;align-items:center;gap:6px">
-            <input type="checkbox" id="ch-save-kr" checked /> 安全保存至系统密钥链
+            <input type="checkbox" id="ch-save-kr" checked /> 记住密码（加密保存至软件本地目录，下次自动登录）
           </label>
           <div style="display:flex;justify-content:flex-end;gap:8px">
             <button class="btn" id="ch-reject">取消</button>

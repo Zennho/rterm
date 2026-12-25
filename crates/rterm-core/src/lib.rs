@@ -5,7 +5,10 @@ pub mod secret;
 pub mod storage;
 
 pub use error::{RtermError, RtermResult};
-pub use keyring::{MemorySecretStore, OsKeyringStore, SecretStore};
+pub use keyring::{
+    FileSecretStore, MemorySecretStore, OsKeyringStore, SecretStore,
+    host_password_credential_key, passphrase_credential_key, password_credential_key,
+};
 pub use model::*;
 pub use secret::SecretString;
 pub use storage::{ConfigStore, PersistedState};
@@ -142,5 +145,114 @@ mod tests {
         let settings: AppSettings = serde_json::from_str(legacy_json).unwrap();
         assert!(settings.auto_update);
         assert_eq!(settings.theme, "dark");
+    }
+
+    #[test]
+    fn file_secret_store_roundtrip_and_persistence() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FileSecretStore::open_in_dir(dir.path()).unwrap();
+        let pwd_key = "password:ops@127.0.0.1:22";
+        let pp_key = passphrase_credential_key("~/.ssh/id_ed25519");
+        let pwd_val = "密码-s3cr3t!@#$%^&*()";
+        let pp_val = "passphrase-中文口令-42";
+
+        assert!(!store.has_secret(pwd_key).unwrap());
+        assert!(store.get_secret(pwd_key).unwrap().is_none());
+
+        store
+            .set_secret(pwd_key, &SecretString::new(pwd_val))
+            .unwrap();
+        store
+            .set_secret(&pp_key, &SecretString::new(pp_val))
+            .unwrap();
+        assert!(store.has_secret(pwd_key).unwrap());
+        assert_eq!(store.get_secret(pwd_key).unwrap().unwrap().expose(), pwd_val);
+        assert_eq!(store.get_secret(&pp_key).unwrap().unwrap().expose(), pp_val);
+
+        // 确认密文文件中不包含明文凭据
+        let raw_enc = std::fs::read(store.data_path()).unwrap();
+        assert!(!raw_enc.windows(pwd_val.len()).any(|w| w == pwd_val.as_bytes()));
+        assert!(!raw_enc.windows(pp_val.len()).any(|w| w == pp_val.as_bytes()));
+
+        // 模拟重启应用重新打开
+        let reopened = FileSecretStore::open_in_dir(dir.path()).unwrap();
+        assert_eq!(
+            reopened.get_secret(pwd_key).unwrap().unwrap().expose(),
+            pwd_val
+        );
+        assert_eq!(
+            reopened.get_secret(&pp_key).unwrap().unwrap().expose(),
+            pp_val
+        );
+
+        // 覆盖更新
+        reopened
+            .set_secret(pwd_key, &SecretString::new("new-password-999"))
+            .unwrap();
+        let reopened2 = FileSecretStore::open_in_dir(dir.path()).unwrap();
+        assert_eq!(
+            reopened2.get_secret(pwd_key).unwrap().unwrap().expose(),
+            "new-password-999"
+        );
+
+        // 删除后重新打开确认已清除
+        reopened2.delete_secret(pwd_key).unwrap();
+        let reopened3 = FileSecretStore::open_in_dir(dir.path()).unwrap();
+        assert!(!reopened3.has_secret(pwd_key).unwrap());
+        assert!(reopened3.get_secret(pwd_key).unwrap().is_none());
+        assert_eq!(
+            reopened3.get_secret(&pp_key).unwrap().unwrap().expose(),
+            pp_val
+        );
+    }
+
+    #[test]
+    fn file_secret_store_detects_tampering_and_missing_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FileSecretStore::open_in_dir(dir.path()).unwrap();
+        store
+            .set_secret("k1", &SecretString::new("secret-value"))
+            .unwrap();
+        let data_path = store.data_path().to_path_buf();
+        let key_path = store.key_path().to_path_buf();
+        drop(store);
+
+        // 篡改密文字节应触发解密/校验错误
+        let backup = std::fs::read(&data_path).unwrap();
+        let mut tampered = backup.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0x5A;
+        std::fs::write(&data_path, &tampered).unwrap();
+        assert!(FileSecretStore::open_in_dir(dir.path()).is_err());
+
+        // 恢复密文但删除主密钥文件应返回错误
+        std::fs::write(&data_path, &backup).unwrap();
+        std::fs::remove_file(&key_path).unwrap();
+        assert!(FileSecretStore::open_in_dir(dir.path()).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_secret_store_enforces_0600_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = FileSecretStore::open_in_dir(dir.path()).unwrap();
+        store
+            .set_secret("k1", &SecretString::new("v1"))
+            .unwrap();
+
+        let key_mode = std::fs::metadata(store.key_path())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        let data_mode = std::fs::metadata(store.data_path())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(key_mode, 0o600);
+        assert_eq!(data_mode, 0o600);
     }
 }

@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use rterm_core::{
     AuthChallenge, AuthMethod, ChallengeAnswer, HostConfig, KeyboardPromptItem, RtermError,
-    RtermResult, SecretStore, SecretString,
+    RtermResult, SecretStore, SecretString, passphrase_credential_key, password_credential_key,
 };
 use russh::client::{AuthResult, Handle, Handler, KeyboardInteractiveAuthResponse};
 use russh::keys::{PrivateKeyWithHashAlg, load_secret_key};
@@ -139,7 +139,7 @@ async fn load_private_key_with_prompt(
     if let Ok(k) = load_secret_key(&expanded, None) {
         return Ok(k);
     }
-    let kr_key = format!("passphrase:{key_path}");
+    let kr_key = passphrase_credential_key(key_path);
     if let Ok(Some(saved)) = secret_store.get_secret(&kr_key)
         && let Ok(k) = load_secret_key(&expanded, Some(saved.expose()))
     {
@@ -158,7 +158,9 @@ async fn load_private_key_with_prompt(
             let secret = SecretString::new(passphrase);
             let k = load_secret_key(&expanded, Some(secret.expose()))
                 .map_err(|e| RtermError::Auth(format!("解密私钥失败：{e}")))?;
-            let _ = secret_store.set_secret(&kr_key, &secret);
+            if let Err(e) = secret_store.set_secret(&kr_key, &secret) {
+                tracing::warn!("保存私钥口令到本地凭据库失败：{e}");
+            }
             Ok(k)
         }
         ChallengeAnswer::Cancel => Err(RtermError::Cancelled),
@@ -294,31 +296,45 @@ async fn try_password_auth<H: Handler>(
     handle: &mut Handle<H>,
     host: &HostConfig,
     credential_ref: Option<&str>,
-    save_to_keyring: bool,
+    _save_to_keyring: bool,
     secret_store: &dyn SecretStore,
     callback: &dyn AuthCallback,
 ) -> RtermResult<bool> {
-    let kr_key = credential_ref
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
-        .unwrap_or_else(|| format!("password:{}@{}:{}", host.username, host.host, host.port));
+    let kr_key = password_credential_key(host, credential_ref);
 
-    if let Ok(Some(saved)) = secret_store.get_secret(&kr_key) {
-        let res = handle
-            .authenticate_password(&host.username, saved.expose())
-            .await
-            .map_err(|e| RtermError::Auth(format!("密码认证失败：{e}")))?;
-        if res.success() {
-            return Ok(true);
+    let mut had_stale_secret = false;
+    match secret_store.get_secret(&kr_key) {
+        Ok(Some(saved)) => {
+            callback
+                .on_stage("auth", "正在使用已保存的本地凭据登录…")
+                .await;
+            let res = handle
+                .authenticate_password(&host.username, saved.expose())
+                .await
+                .map_err(|e| RtermError::Auth(format!("密码认证失败：{e}")))?;
+            if res.success() {
+                return Ok(true);
+            }
+            had_stale_secret = true;
+        }
+        Ok(None) => {}
+        Err(e) => {
+            tracing::warn!("读取本地凭据失败，将回退为交互输入：{e}");
         }
     }
+
+    let reason = if had_stale_secret {
+        "已保存的密码认证失败，请重新输入 SSH 登录密码"
+    } else {
+        "请输入 SSH 登录密码"
+    };
 
     let answer = callback
         .on_challenge(AuthChallenge::PasswordPrompt {
             challenge_id: Uuid::new_v4().to_string(),
             host: host.name.clone(),
             username: host.username.clone(),
-            reason: "请输入 SSH 登录密码".to_owned(),
+            reason: reason.to_owned(),
         })
         .await?;
 
@@ -330,8 +346,15 @@ async fn try_password_auth<H: Handler>(
                 .await
                 .map_err(|e| RtermError::Auth(format!("密码认证失败：{e}")))?;
             if res.success() {
-                if save || save_to_keyring {
-                    let _ = secret_store.set_secret(&kr_key, &secret);
+                if save {
+                    if let Err(e) = secret_store.set_secret(&kr_key, &secret) {
+                        tracing::warn!("保存密码到本地凭据库失败：{e}");
+                        callback
+                            .on_stage("auth", &format!("登录成功，但保存本地密码失败：{e}"))
+                            .await;
+                    }
+                } else if had_stale_secret {
+                    let _ = secret_store.delete_secret(&kr_key);
                 }
                 return Ok(true);
             }

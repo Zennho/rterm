@@ -10,10 +10,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use rterm_auth::{AutoAcceptHostKeyCallback, verify_host_key};
+use async_trait::async_trait;
+use rterm_auth::{AuthCallback, AutoAcceptHostKeyCallback, verify_host_key};
 use rterm_core::{
-    AuthFallbackChain, AuthMethod, ConflictPolicy, HostConfig, HostKeyVerdict, MemorySecretStore,
-    MonitorConfig, TransferStatus, TunnelRule, TunnelType, X11ForwardConfig,
+    AuthChallenge, AuthFallbackChain, AuthMethod, ChallengeAnswer, ConflictPolicy, FileSecretStore,
+    HostConfig, HostKeyVerdict, MemorySecretStore, MonitorConfig, RtermResult, TransferStatus,
+    TunnelRule, TunnelType, X11ForwardConfig,
 };
 use rterm_sftp::TransferManager;
 use rterm_ssh::SessionManager;
@@ -956,4 +958,184 @@ async fn e2e_x11_rejects_bad_spoofed_cookie() {
         "错误欺骗 Cookie 必须被 rterm-x11 拦截，不得转发到本地 X Server"
     );
     manager.disconnect(&info.session_id).await.unwrap();
+}
+
+struct SaveChoicePasswordCallback {
+    password: String,
+    save: bool,
+}
+
+#[async_trait]
+impl AuthCallback for SaveChoicePasswordCallback {
+    async fn on_stage(&self, _stage: &str, _detail: &str) {}
+
+    async fn on_host_key(
+        &self,
+        _host: &str,
+        _port: u16,
+        verdict: HostKeyVerdict,
+    ) -> RtermResult<bool> {
+        Ok(!matches!(verdict, HostKeyVerdict::Mismatch { .. }))
+    }
+
+    async fn on_challenge(&self, challenge: AuthChallenge) -> RtermResult<ChallengeAnswer> {
+        match challenge {
+            AuthChallenge::PasswordPrompt { .. } => Ok(ChallengeAnswer::Password {
+                password: self.password.clone(),
+                save: self.save,
+            }),
+            _ => Ok(ChallengeAnswer::Cancel),
+        }
+    }
+}
+
+#[tokio::test]
+async fn e2e_file_secret_store_remembers_password_across_restarts() {
+    let dummy_key = PrivateKey::random(&mut safe_rng(), Algorithm::Ed25519).unwrap();
+    let (ssh_addr, _hk, _lc) = spawn_test_server(
+        dummy_key.public_key().clone(),
+        None,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .await;
+
+    let make_host = || HostConfig {
+        id: "h-remember".into(),
+        name: "remember-host".into(),
+        group: "test".into(),
+        host: "127.0.0.1".into(),
+        port: ssh_addr.port(),
+        username: "ops".into(),
+        auth_chain: AuthFallbackChain {
+            methods: vec![AuthMethod::Password {
+                credential_ref: None,
+                save_to_keyring: true,
+            }],
+            stop_on_cancel: true,
+        },
+        proxy_jump: None,
+        x11: X11ForwardConfig::default(),
+        monitor: MonitorConfig {
+            enabled: false,
+            interval_secs: 5,
+        },
+        remote_root: Some("/".into()),
+        keepalive_secs: 30,
+    };
+
+    // 场景 1：首次输入密码并勾选保存，重启后免密直连成功
+    let tmp_save = tempfile::tempdir().unwrap();
+    let kh_save = tmp_save.path().join("known_hosts");
+    let manager = SessionManager::with_known_hosts(kh_save);
+    let secrets1: Arc<dyn rterm_core::SecretStore> =
+        Arc::new(FileSecretStore::open_in_dir(tmp_save.path()).unwrap());
+    let host = make_host();
+
+    let info1 = manager
+        .connect_host(
+            host.clone(),
+            std::slice::from_ref(&host),
+            secrets1,
+            Arc::new(SaveChoicePasswordCallback {
+                password: "rterm-pass".into(),
+                save: true,
+            }),
+            |_| {},
+            |_, _, _| {},
+            80,
+            24,
+            None,
+        )
+        .await
+        .expect("首次输入密码应连接成功");
+    assert_eq!(info1.auth_used, "Password");
+
+    let enc_path = tmp_save.path().join("credentials.enc");
+    let key_path = tmp_save.path().join("credentials.key");
+    assert!(enc_path.exists(), "应生成本地加密凭据文件 credentials.enc");
+    assert!(key_path.exists(), "应生成本地主密钥文件 credentials.key");
+    let enc_bytes = std::fs::read(&enc_path).unwrap();
+    assert!(
+        !enc_bytes
+            .windows(b"rterm-pass".len())
+            .any(|w| w == b"rterm-pass"),
+        "credentials.enc 不得包含明文密码"
+    );
+
+    manager.disconnect(&info1.session_id).await.unwrap();
+
+    // 重新打开 FileSecretStore 模拟应用重启，并传入无密码回调验证免密直连
+    let secrets2: Arc<dyn rterm_core::SecretStore> =
+        Arc::new(FileSecretStore::open_in_dir(tmp_save.path()).unwrap());
+    let info2 = manager
+        .connect_host(
+            host.clone(),
+            std::slice::from_ref(&host),
+            secrets2,
+            Arc::new(AutoAcceptHostKeyCallback {
+                trust_unknown: true,
+                password: None,
+                otp_responses: vec![],
+            }),
+            |_| {},
+            |_, _, _| {},
+            80,
+            24,
+            None,
+        )
+        .await
+        .expect("重启后应直接复用本地加密密码免密登录");
+    assert_eq!(info2.auth_used, "Password");
+    manager.disconnect(&info2.session_id).await.unwrap();
+
+    // 场景 2：首次不勾选保存时，重启后不应缓存密码
+    let tmp_nosave = tempfile::tempdir().unwrap();
+    let kh_nosave = tmp_nosave.path().join("known_hosts");
+    let manager_ns = SessionManager::with_known_hosts(kh_nosave);
+    let secrets_ns1: Arc<dyn rterm_core::SecretStore> =
+        Arc::new(FileSecretStore::open_in_dir(tmp_nosave.path()).unwrap());
+
+    let info_ns1 = manager_ns
+        .connect_host(
+            host.clone(),
+            std::slice::from_ref(&host),
+            secrets_ns1,
+            Arc::new(SaveChoicePasswordCallback {
+                password: "rterm-pass".into(),
+                save: false,
+            }),
+            |_| {},
+            |_, _, _| {},
+            80,
+            24,
+            None,
+        )
+        .await
+        .expect("不保存密码时首次输入仍应连接成功");
+    assert_eq!(info_ns1.auth_used, "Password");
+    manager_ns.disconnect(&info_ns1.session_id).await.unwrap();
+
+    let secrets_ns2: Arc<dyn rterm_core::SecretStore> =
+        Arc::new(FileSecretStore::open_in_dir(tmp_nosave.path()).unwrap());
+    let err_ns2 = manager_ns
+        .connect_host(
+            host.clone(),
+            std::slice::from_ref(&host),
+            secrets_ns2,
+            Arc::new(AutoAcceptHostKeyCallback {
+                trust_unknown: true,
+                password: None,
+                otp_responses: vec![],
+            }),
+            |_| {},
+            |_, _, _| {},
+            80,
+            24,
+            None,
+        )
+        .await;
+    assert!(
+        err_ns2.is_err(),
+        "未勾选保存密码时，重启后无密码回调应触发认证取消/失败"
+    );
 }

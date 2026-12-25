@@ -14,6 +14,9 @@ import {
 import type { SftpEntry, TransferProgress } from '../api/types';
 import { esc, fmtBytes, fmtRate, fmtTime, showToast } from '../utils';
 
+const FOLDER_ICO = `<svg class="ico ico-sm" style="color:var(--color-accent)" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>`;
+const FILE_ICO = `<svg class="ico ico-sm" style="color:var(--color-muted)" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/></svg>`;
+
 export class SftpPanel {
   private root: HTMLElement;
   private sessionId: string | null = null;
@@ -32,7 +35,11 @@ export class SftpPanel {
     this.root = root;
     this.onClose = onClose;
     this.onSpeedText = onSpeedText;
-    this.render();
+    this.initLayout();
+    this.updateSessionState();
+    this.renderLocalList(true);
+    this.renderRemoteList(true);
+    this.renderQueue();
     void this.refreshLocal();
   }
 
@@ -44,11 +51,12 @@ export class SftpPanel {
     this.sessionId = sessionId;
     this.remotePath = remoteRoot || '.';
     this.selectedRemote = null;
+    this.updateSessionState();
     if (sessionId) {
-      await Promise.all([this.refreshRemote(this.remotePath), this.refreshTransfers()]);
+      await Promise.all([this.refreshRemote(this.remotePath, true), this.refreshTransfers()]);
     } else {
       this.remoteEntries = [];
-      this.render();
+      this.renderRemoteList(true);
     }
   }
 
@@ -63,24 +71,28 @@ export class SftpPanel {
     }
   }
 
-  private async refreshLocal(path?: string): Promise<void> {
+  private async refreshLocal(path?: string, forceResetScroll = false): Promise<void> {
+    const prevPath = this.localPath;
     try {
       const res = await sftpListLocal(path);
+      const dirChanged = res.path !== prevPath;
       this.localPath = res.path;
       this.localEntries = res.entries;
-      this.render();
+      this.renderLocalList(forceResetScroll || dirChanged);
     } catch (e) {
       showToast(`读取本地目录失败：${String(e)}`);
     }
   }
 
-  private async refreshRemote(path: string): Promise<void> {
+  private async refreshRemote(path: string, forceResetScroll = false): Promise<void> {
     if (!this.sessionId) return;
+    const prevPath = this.remotePath;
     try {
       const res = await sftpListRemote(this.sessionId, path);
+      const dirChanged = res.path !== prevPath;
       this.remotePath = res.path;
       this.remoteEntries = res.entries;
-      this.render();
+      this.renderRemoteList(forceResetScroll || dirChanged);
     } catch (e) {
       showToast(`读取远端目录失败：${String(e)}`);
     }
@@ -107,48 +119,22 @@ export class SftpPanel {
     return dir.endsWith(sep) ? `${dir}${name}` : `${dir}${sep}${name}`;
   }
 
-  private render(): void {
+  /** 仅初始化一次面板骨架与事件绑定，避免点击文件时重建 DOM 导致滚动条跳回顶部。 */
+  private initLayout(): void {
     this.root.classList.toggle('maximized', this.maximized);
-    const folderIco = `<svg class="ico ico-sm" style="color:var(--color-accent)" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>`;
-    const fileIco = `<svg class="ico ico-sm" style="color:var(--color-muted)" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/></svg>`;
-
-    const localRows = this.localEntries
-      .map(
-        (e) => `
-      <tr class="${this.selectedLocal?.fullPath === e.fullPath ? 'selected' : ''}" data-local-path="${esc(e.fullPath)}">
-        <td><div class="sftp-name-cell">${e.isDir ? folderIco : fileIco}<span class="sftp-name-text">${esc(e.name)}</span></div></td>
-        <td class="num">${e.isDir ? '-' : fmtBytes(e.size)}</td>
-        <td class="num">${fmtTime(e.mtimeSecs)}</td>
-      </tr>`
-      )
-      .join('');
-
-    const remoteRows = this.sessionId
-      ? this.remoteEntries
-          .map(
-            (e) => `
-      <tr class="${this.selectedRemote?.fullPath === e.fullPath ? 'selected' : ''}" data-remote-path="${esc(e.fullPath)}">
-        <td><div class="sftp-name-cell">${e.isDir ? folderIco : fileIco}<span class="sftp-name-text">${esc(e.name)}</span></div></td>
-        <td class="num">${e.isDir ? '-' : fmtBytes(e.size)}</td>
-        <td class="mono">${esc(e.permsText)}</td>
-      </tr>`
-          )
-          .join('')
-      : `<tr><td colspan="3" style="text-align:center;color:var(--color-muted);padding:18px">请先连接 SSH 主机以启用 SFTP 子系统复用</td></tr>`;
-
     this.root.innerHTML = `
       <div class="sftp-topbar">
         <div class="sftp-title-group">
           <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
           <span>SFTP 双栏传输</span>
-          <span class="badge ${this.sessionId ? 'ok' : 'neutral'}">${this.sessionId ? '通道复用 · BLAKE3 续传' : '等待会话'}</span>
+          <span class="badge neutral" id="sftp-session-badge">等待会话</span>
         </div>
         <div class="sftp-actions">
-          <button class="btn ghost sm" id="sftp-mkdir-btn" ${this.sessionId ? '' : 'disabled'}>新建目录</button>
-          <button class="btn ghost sm" id="sftp-chmod-btn" ${this.sessionId ? '' : 'disabled'}>改权限</button>
-          <button class="btn ghost sm" id="sftp-rm-btn" ${this.sessionId ? '' : 'disabled'}>删除</button>
+          <button class="btn ghost sm" id="sftp-mkdir-btn" disabled>新建目录</button>
+          <button class="btn ghost sm" id="sftp-chmod-btn" disabled>改权限</button>
+          <button class="btn ghost sm" id="sftp-rm-btn" disabled>删除</button>
           <button class="btn ghost sm" id="sftp-clear-btn">清空已完成</button>
-          <button class="btn ghost sm" id="sftp-max-btn">${this.maximized ? '还原' : '展开'}</button>
+          <button class="btn ghost sm" id="sftp-max-btn">展开</button>
           <button class="btn ghost icon" id="sftp-hide-btn" title="折叠">
             <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="m6 9 6 6 6-6"/></svg>
           </button>
@@ -160,31 +146,31 @@ export class SftpPanel {
           <div class="sftp-pane-head">
             <span class="sftp-side-tag">本地</span>
             <button class="btn ghost icon" id="sftp-local-up" style="width:22px;height:22px" title="上级目录">↑</button>
-            <span class="sftp-path">${esc(this.localPath)}</span>
+            <span class="sftp-path" id="sftp-local-path"></span>
           </div>
-          <div class="sftp-table-wrap">
+          <div class="sftp-table-wrap" id="sftp-local-wrap">
             <table class="sftp-table">
               <thead><tr><th>名称</th><th style="width:68px">大小</th><th style="width:90px">修改时间</th></tr></thead>
-              <tbody>${localRows}</tbody>
+              <tbody id="sftp-local-tbody"></tbody>
             </table>
           </div>
         </div>
 
         <div class="sftp-bridge">
-          <button class="btn icon" id="sftp-up-btn" title="上传选中文件到远端" ${this.sessionId ? '' : 'disabled'}>→</button>
-          <button class="btn icon" id="sftp-down-btn" title="下载选中文件到本地" ${this.sessionId ? '' : 'disabled'}>←</button>
+          <button class="btn icon" id="sftp-up-btn" title="上传选中文件到远端" disabled>→</button>
+          <button class="btn icon" id="sftp-down-btn" title="下载选中文件到本地" disabled>←</button>
         </div>
 
         <div class="sftp-pane">
           <div class="sftp-pane-head">
             <span class="sftp-side-tag remote">远端</span>
             <button class="btn ghost icon" id="sftp-remote-up" style="width:22px;height:22px" title="上级目录">↑</button>
-            <span class="sftp-path">${esc(this.remotePath)}</span>
+            <span class="sftp-path" id="sftp-remote-path"></span>
           </div>
-          <div class="sftp-table-wrap">
+          <div class="sftp-table-wrap" id="sftp-remote-wrap">
             <table class="sftp-table">
               <thead><tr><th>名称</th><th style="width:68px">大小</th><th style="width:88px">权限</th></tr></thead>
-              <tbody>${remoteRows}</tbody>
+              <tbody id="sftp-remote-tbody"></tbody>
             </table>
           </div>
         </div>
@@ -193,7 +179,90 @@ export class SftpPanel {
       <div class="transfer-queue" id="sftp-queue"></div>`;
 
     this.bindEvents();
-    this.renderQueue();
+  }
+
+  /** 局部同步会话状态徽标与操作按钮可用性。 */
+  private updateSessionState(): void {
+    const connected = !!this.sessionId;
+    const badge = this.root.querySelector<HTMLElement>('#sftp-session-badge');
+    if (badge) {
+      badge.className = `badge ${connected ? 'ok' : 'neutral'}`;
+      badge.textContent = connected ? '通道复用 · BLAKE3 续传' : '等待会话';
+    }
+    const ids = ['#sftp-mkdir-btn', '#sftp-chmod-btn', '#sftp-rm-btn', '#sftp-up-btn', '#sftp-down-btn'];
+    for (const id of ids) {
+      const btn = this.root.querySelector<HTMLButtonElement>(id);
+      if (btn) btn.disabled = !connected;
+    }
+  }
+
+  /** 原地切换选中行高亮样式，绝不重建 DOM 或修改滚动位置。 */
+  private syncSelection(side: 'local' | 'remote'): void {
+    const isLocal = side === 'local';
+    const tbody = this.root.querySelector<HTMLElement>(isLocal ? '#sftp-local-tbody' : '#sftp-remote-tbody');
+    if (!tbody) return;
+    const targetPath = isLocal ? this.selectedLocal?.fullPath : this.selectedRemote?.fullPath;
+    const selector = isLocal ? 'tr[data-local-path]' : 'tr[data-remote-path]';
+    tbody.querySelectorAll<HTMLTableRowElement>(selector).forEach((tr) => {
+      const rowPath = isLocal ? tr.dataset.localPath : tr.dataset.remotePath;
+      tr.classList.toggle('selected', targetPath !== undefined && rowPath === targetPath);
+    });
+  }
+
+  /** 仅局部刷新本地文件列表，并在同目录刷新时保持原有滚动位置。 */
+  private renderLocalList(resetScroll: boolean): void {
+    const pathEl = this.root.querySelector<HTMLElement>('#sftp-local-path');
+    const wrap = this.root.querySelector<HTMLElement>('#sftp-local-wrap');
+    const tbody = this.root.querySelector<HTMLElement>('#sftp-local-tbody');
+    if (!tbody) return;
+
+    const prevScrollTop = wrap ? wrap.scrollTop : 0;
+    if (this.selectedLocal) {
+      this.selectedLocal = this.localEntries.find((e) => e.fullPath === this.selectedLocal?.fullPath) ?? null;
+    }
+    if (pathEl) pathEl.textContent = this.localPath;
+
+    tbody.innerHTML = this.localEntries
+      .map(
+        (e) => `
+      <tr class="${this.selectedLocal?.fullPath === e.fullPath ? 'selected' : ''}" data-local-path="${esc(e.fullPath)}">
+        <td><div class="sftp-name-cell">${e.isDir ? FOLDER_ICO : FILE_ICO}<span class="sftp-name-text">${esc(e.name)}</span></div></td>
+        <td class="num">${e.isDir ? '-' : fmtBytes(e.size)}</td>
+        <td class="num">${fmtTime(e.mtimeSecs)}</td>
+      </tr>`
+      )
+      .join('');
+
+    if (wrap) wrap.scrollTop = resetScroll ? 0 : prevScrollTop;
+  }
+
+  /** 仅局部刷新远端文件列表，并在同目录刷新时保持原有滚动位置。 */
+  private renderRemoteList(resetScroll: boolean): void {
+    const pathEl = this.root.querySelector<HTMLElement>('#sftp-remote-path');
+    const wrap = this.root.querySelector<HTMLElement>('#sftp-remote-wrap');
+    const tbody = this.root.querySelector<HTMLElement>('#sftp-remote-tbody');
+    if (!tbody) return;
+
+    const prevScrollTop = wrap ? wrap.scrollTop : 0;
+    if (this.selectedRemote) {
+      this.selectedRemote = this.remoteEntries.find((e) => e.fullPath === this.selectedRemote?.fullPath) ?? null;
+    }
+    if (pathEl) pathEl.textContent = this.remotePath;
+
+    tbody.innerHTML = this.sessionId
+      ? this.remoteEntries
+          .map(
+            (e) => `
+      <tr class="${this.selectedRemote?.fullPath === e.fullPath ? 'selected' : ''}" data-remote-path="${esc(e.fullPath)}">
+        <td><div class="sftp-name-cell">${e.isDir ? FOLDER_ICO : FILE_ICO}<span class="sftp-name-text">${esc(e.name)}</span></div></td>
+        <td class="num">${e.isDir ? '-' : fmtBytes(e.size)}</td>
+        <td class="mono">${esc(e.permsText)}</td>
+      </tr>`
+          )
+          .join('')
+      : `<tr><td colspan="3" style="text-align:center;color:var(--color-muted);padding:18px">请先连接 SSH 主机以启用 SFTP 子系统复用</td></tr>`;
+
+    if (wrap) wrap.scrollTop = resetScroll ? 0 : prevScrollTop;
   }
 
   private renderQueue(): void {
@@ -262,31 +331,39 @@ export class SftpPanel {
     this.root.querySelector('#sftp-hide-btn')?.addEventListener('click', () => this.onClose());
     this.root.querySelector('#sftp-max-btn')?.addEventListener('click', () => {
       this.maximized = !this.maximized;
-      this.render();
+      this.root.classList.toggle('maximized', this.maximized);
+      const maxBtn = this.root.querySelector<HTMLButtonElement>('#sftp-max-btn');
+      if (maxBtn) maxBtn.textContent = this.maximized ? '还原' : '展开';
     });
     this.root.querySelector('#sftp-local-up')?.addEventListener('click', () => void this.refreshLocal(this.parentDir(this.localPath)));
     this.root.querySelector('#sftp-remote-up')?.addEventListener('click', () => void this.refreshRemote(this.parentDir(this.remotePath)));
 
-    this.root.querySelectorAll<HTMLTableRowElement>('[data-local-path]').forEach((tr) => {
-      tr.addEventListener('click', () => {
-        this.selectedLocal = this.localEntries.find((e) => e.fullPath === tr.dataset.localPath) ?? null;
-        this.render();
-      });
-      tr.addEventListener('dblclick', () => {
-        const entry = this.localEntries.find((e) => e.fullPath === tr.dataset.localPath);
-        if (entry?.isDir) void this.refreshLocal(entry.fullPath);
-      });
+    const localTbody = this.root.querySelector<HTMLElement>('#sftp-local-tbody');
+    localTbody?.addEventListener('click', (e) => {
+      const tr = (e.target as HTMLElement | null)?.closest<HTMLTableRowElement>('tr[data-local-path]');
+      if (!tr) return;
+      this.selectedLocal = this.localEntries.find((item) => item.fullPath === tr.dataset.localPath) ?? null;
+      this.syncSelection('local');
+    });
+    localTbody?.addEventListener('dblclick', (e) => {
+      const tr = (e.target as HTMLElement | null)?.closest<HTMLTableRowElement>('tr[data-local-path]');
+      if (!tr) return;
+      const entry = this.localEntries.find((item) => item.fullPath === tr.dataset.localPath);
+      if (entry?.isDir) void this.refreshLocal(entry.fullPath);
     });
 
-    this.root.querySelectorAll<HTMLTableRowElement>('[data-remote-path]').forEach((tr) => {
-      tr.addEventListener('click', () => {
-        this.selectedRemote = this.remoteEntries.find((e) => e.fullPath === tr.dataset.remotePath) ?? null;
-        this.render();
-      });
-      tr.addEventListener('dblclick', () => {
-        const entry = this.remoteEntries.find((e) => e.fullPath === tr.dataset.remotePath);
-        if (entry?.isDir) void this.refreshRemote(entry.fullPath);
-      });
+    const remoteTbody = this.root.querySelector<HTMLElement>('#sftp-remote-tbody');
+    remoteTbody?.addEventListener('click', (e) => {
+      const tr = (e.target as HTMLElement | null)?.closest<HTMLTableRowElement>('tr[data-remote-path]');
+      if (!tr) return;
+      this.selectedRemote = this.remoteEntries.find((item) => item.fullPath === tr.dataset.remotePath) ?? null;
+      this.syncSelection('remote');
+    });
+    remoteTbody?.addEventListener('dblclick', (e) => {
+      const tr = (e.target as HTMLElement | null)?.closest<HTMLTableRowElement>('tr[data-remote-path]');
+      if (!tr) return;
+      const entry = this.remoteEntries.find((item) => item.fullPath === tr.dataset.remotePath);
+      if (entry?.isDir) void this.refreshRemote(entry.fullPath);
     });
 
     this.root.querySelector('#sftp-up-btn')?.addEventListener('click', async () => {

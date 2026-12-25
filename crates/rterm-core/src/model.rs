@@ -1,14 +1,14 @@
 use serde::{Deserialize, Serialize};
 
-/// 单一 SSH 认证方式配置（明文凭据绝不落盘，仅引用系统密钥链或连接时交互输入）。
+/// 单一 SSH 认证方式配置（明文凭据绝不落盘到 `state.json`，仅引用本地加密凭据库或连接时交互输入）。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum AuthMethod {
     /// 密码认证。
     Password {
-        /// 系统密钥链中的凭据引用键名。
+        /// 本地加密凭据库中的凭据引用键名。
         credential_ref: Option<String>,
-        /// 是否在首次输入成功后保存到系统密钥链。
+        /// 是否在首次输入成功后保存到本地加密凭据库。
         save_to_keyring: bool,
     },
     /// 本地私钥或 Vault 密钥文件认证。

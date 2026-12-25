@@ -6,6 +6,8 @@ license.workspace = true
 description = "rterm 核心领域模型、错误枚举、敏感信息零化封装、系统密钥链与原子持久化存储"
 
 [dependencies]
+aes-gcm.workspace = true
+getrandom.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

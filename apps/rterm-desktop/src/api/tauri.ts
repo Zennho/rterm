@@ -56,6 +56,21 @@ export async function deleteHost(hostId: string): Promise<void> {
   return invoke('delete_host', { hostId });
 }
 
+export async function hostHasSavedPassword(hostId: string): Promise<boolean> {
+  if (!isTauriRuntime()) return false;
+  return invoke<boolean>('host_has_saved_password', { hostId });
+}
+
+export async function hostSetPassword(hostId: string, password: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  return invoke('host_set_password', { hostId, password });
+}
+
+export async function hostClearPassword(hostId: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  return invoke('host_clear_password', { hostId });
+}
+
 export async function getSettings(): Promise<AppSettings> {
   if (!isTauriRuntime()) {
     return {

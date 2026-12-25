@@ -1147,6 +1147,7 @@ button {
   text-overflow: ellipsis;
   color: var(--color-text-secondary);
   cursor: pointer;
+  user-select: none;
 }
 .sftp-table tr:hover td {
   background: var(--color-surface-2);

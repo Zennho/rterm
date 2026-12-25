@@ -10,7 +10,7 @@ pub enum RtermError {
     #[error("配置读写错误：{0}")]
     Config(String),
 
-    #[error("系统密钥链错误：{0}")]
+    #[error("凭据存储错误：{0}")]
     Keyring(String),
 
     #[error("服务器 HostKey 校验失败：{0}")]

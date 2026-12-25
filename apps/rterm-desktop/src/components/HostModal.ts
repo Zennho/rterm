@@ -1,4 +1,11 @@
-import { deleteHost, saveHost, x11ProbeLocal } from '../api/tauri';
+import {
+  deleteHost,
+  hostClearPassword,
+  hostHasSavedPassword,
+  hostSetPassword,
+  saveHost,
+  x11ProbeLocal
+} from '../api/tauri';
 import type { AuthMethod, HostConfig } from '../api/types';
 import { esc, showToast } from '../utils';
 
@@ -36,6 +43,9 @@ function defaultAuthMethod(type: AuthMethod['type']): AuthMethod {
 export class HostModal {
   private backdrop: HTMLElement;
   private draft: HostConfig | null = null;
+  private draftPassword = '';
+  private hasSavedPassword = false;
+  private openSeq = 0;
   private isEdit = false;
   private allHosts: HostConfig[] = [];
   private onSaved: (host: HostConfig, connectAfter: boolean) => void;
@@ -57,6 +67,9 @@ export class HostModal {
   public open(host: HostConfig | null, allHosts: HostConfig[]): void {
     this.allHosts = allHosts;
     this.isEdit = !!host;
+    this.draftPassword = '';
+    this.hasSavedPassword = false;
+    const seq = ++this.openSeq;
     this.draft = host
       ? JSON.parse(JSON.stringify(host))
       : {
@@ -85,11 +98,25 @@ export class HostModal {
         };
     this.render();
     this.backdrop.classList.add('open');
+
+    if (host) {
+      void hostHasSavedPassword(host.id)
+        .then((saved) => {
+          if (seq !== this.openSeq || this.draft?.id !== host.id) return;
+          this.hasSavedPassword = saved;
+          this.syncInputs();
+          this.render();
+        })
+        .catch(() => {});
+    }
   }
 
   public close(): void {
+    this.openSeq++;
     this.backdrop.classList.remove('open');
     this.draft = null;
+    this.draftPassword = '';
+    this.hasSavedPassword = false;
   }
 
   private syncInputs(): void {
@@ -115,6 +142,9 @@ export class HostModal {
       primary.handlePath = val('#hm-fido-path').trim() || primary.handlePath;
     }
 
+    const pwdInput = this.backdrop.querySelector<HTMLInputElement>('#hm-password');
+    if (pwdInput) this.draftPassword = pwdInput.value;
+
     const disp = this.backdrop.querySelector<HTMLInputElement>('#hm-x11-display');
     if (disp) this.draft.x11.localDisplayOverride = disp.value.trim() || null;
     const xmode = this.backdrop.querySelector<HTMLSelectElement>('#hm-x11-mode');
@@ -123,8 +153,27 @@ export class HostModal {
 
   private renderAuthDetail(m: AuthMethod): string {
     switch (m.type) {
-      case 'password':
-        return `<div class="callout info">连接时将弹窗输入密码；勾选保存后会写入系统原生密钥链（Keychain / Secret Service / Credential Manager）。</div>`;
+      case 'password': {
+        const pwdPlaceholder = this.hasSavedPassword
+          ? '已保存本地加密密码，留空保持不变，输入新密码可覆盖'
+          : '可选，留空则在首次连接时输入并自动记住';
+        return `
+          <div class="field">
+            <label style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+              <span>SSH 登录密码</span>
+              ${this.isEdit && this.hasSavedPassword ? '<span class="badge ok">已记住密码</span>' : ''}
+            </label>
+            <input class="input" id="hm-password" type="password" value="${esc(this.draftPassword)}" placeholder="${esc(pwdPlaceholder)}" autocomplete="new-password" />
+          </div>
+          ${
+            this.isEdit && this.hasSavedPassword
+              ? `<div style="display:flex;justify-content:flex-end">
+                  <button type="button" class="btn danger sm" id="hm-clear-password">清除已保存密码</button>
+                </div>`
+              : ''
+          }
+          <div class="callout info">密码将使用 AES-256-GCM 加密保存在 rterm 本地应用目录中（不调用系统钥匙串），首次输入后下次连接自动登录。</div>`;
+      }
       case 'publicKey':
         return `<div class="field"><label>私钥文件路径</label><input class="input mono" id="hm-key-path" value="${esc(m.keyPath)}" /></div>`;
       case 'sshAgent':
@@ -218,7 +267,7 @@ export class HostModal {
           </div>
         </div>
         <div class="modal-foot">
-          <div>${this.isEdit ? `<button class="btn danger sm" id="hm-delete">删除主机</button>` : `<span class="mon-sub">凭据仅托管于系统密钥链</span>`}</div>
+          <div>${this.isEdit ? `<button class="btn danger sm" id="hm-delete">删除主机</button>` : `<span class="mon-sub">凭据 AES-256-GCM 加密保存于本地应用目录</span>`}</div>
           <div style="display:flex;gap:8px;flex-shrink:0">
             <button class="btn" id="hm-cancel">取消</button>
             <button class="btn" id="hm-save">保存</button>
@@ -249,6 +298,19 @@ export class HostModal {
       this.render();
     });
 
+    this.backdrop.querySelector('#hm-clear-password')?.addEventListener('click', async () => {
+      if (!this.draft) return;
+      try {
+        await hostClearPassword(this.draft.id);
+        this.hasSavedPassword = false;
+        this.syncInputs();
+        this.render();
+        showToast('已清除该主机的本地保存密码');
+      } catch (e) {
+        showToast(`清除密码失败：${String(e)}`);
+      }
+    });
+
     this.backdrop.querySelector('#hm-x11-probe')?.addEventListener('click', async () => {
       const list = await x11ProbeLocal();
       const ok = list.find((p) => p.available);
@@ -264,6 +326,10 @@ export class HostModal {
       }
       try {
         const saved = await saveHost(this.draft);
+        if (this.draftPassword.length > 0) {
+          await hostSetPassword(saved.id, this.draftPassword);
+          this.draftPassword = '';
+        }
         this.close();
         this.onSaved(saved, connectAfter);
       } catch (e) {
