@@ -1,0 +1,17 @@
+[package]
+name = "rterm-sftp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "rterm SFTP 异步文件传输引擎：并发调度、64KB 流水线、BLAKE3 尾部校验断点续传、令牌桶限速与进度节流"
+
+[dependencies]
+rterm-core.workspace = true
+russh-sftp.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+blake3.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

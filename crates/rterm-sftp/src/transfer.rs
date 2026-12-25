@@ -1,0 +1,628 @@
+use std::collections::HashMap;
+use std::io::SeekFrom;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use rterm_core::{
+    ConflictPolicy, RtermError, RtermResult, TransferDirection, TransferProgress, TransferStatus,
+};
+use russh_sftp::protocol::OpenFlags;
+use tokio::fs::{File as LocalFile, OpenOptions as LocalOpenOptions};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use tokio::sync::{Mutex, Notify, Semaphore};
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+use crate::client::SftpClient;
+
+/// 单次异步分片大小（64 KiB）。
+const CHUNK_SIZE: usize = 64 * 1024;
+/// 断点续传尾部哈希校验窗口（64 KiB）。
+const RESUME_HASH_WINDOW: u64 = 64 * 1024;
+
+struct TaskHandle {
+    progress: Arc<Mutex<TransferProgress>>,
+    paused: Arc<AtomicBool>,
+    resume_notify: Arc<Notify>,
+    cancel: CancellationToken,
+}
+
+/// 并发 SFTP 文件传输管理器：支持信号量限流、BLAKE3 尾部校验断点续传、速率上限与 100ms 节流回调。
+pub struct TransferManager {
+    concurrency: Arc<AtomicUsize>,
+    semaphore: Arc<Mutex<Arc<Semaphore>>>,
+    speed_limit_bps: Arc<AtomicU64>,
+    tasks: Arc<Mutex<HashMap<String, TaskHandle>>>,
+    order: Arc<Mutex<Vec<String>>>,
+}
+
+impl TransferManager {
+    /// 创建指定默认并发数与速率上限（`0` 表示不限速）的传输管理器。
+    pub fn new(concurrency: usize, speed_limit_bps: u64) -> Self {
+        let cap = concurrency.max(1);
+        Self {
+            concurrency: Arc::new(AtomicUsize::new(cap)),
+            semaphore: Arc::new(Mutex::new(Arc::new(Semaphore::new(cap)))),
+            speed_limit_bps: Arc::new(AtomicU64::new(speed_limit_bps)),
+            tasks: Arc::new(Mutex::new(HashMap::new())),
+            order: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    /// 运行时更新默认并发度（对后续新任务生效）。
+    pub async fn set_concurrency(&self, concurrency: usize) {
+        let cap = concurrency.clamp(1, 8);
+        self.concurrency.store(cap, Ordering::Relaxed);
+        *self.semaphore.lock().await = Arc::new(Semaphore::new(cap));
+    }
+
+    /// 运行时更新全局限速（字节/秒，0 表示不限速）。
+    pub fn set_speed_limit(&self, bps: u64) {
+        self.speed_limit_bps.store(bps, Ordering::Relaxed);
+    }
+
+    /// 查询全部传输任务快照（最新在前）。
+    pub async fn list_transfers(&self) -> Vec<TransferProgress> {
+        let ids = self.order.lock().await.clone();
+        let map = self.tasks.lock().await;
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids.into_iter().rev() {
+            if let Some(h) = map.get(&id) {
+                out.push(h.progress.lock().await.clone());
+            }
+        }
+        out
+    }
+
+    /// 取消指定任务。
+    pub async fn cancel(&self, transfer_id: &str) {
+        if let Some(h) = self.tasks.lock().await.get(transfer_id) {
+            h.cancel.cancel();
+            h.resume_notify.notify_waiters();
+        }
+    }
+
+    /// 切换指定任务的暂停/恢复状态。
+    pub async fn toggle_pause(&self, transfer_id: &str) -> RtermResult<bool> {
+        let map = self.tasks.lock().await;
+        let h = map
+            .get(transfer_id)
+            .ok_or_else(|| RtermError::NotFound(format!("未找到传输任务：{transfer_id}")))?;
+        let now_paused = !h.paused.load(Ordering::Relaxed);
+        h.paused.store(now_paused, Ordering::Relaxed);
+        let mut p = h.progress.lock().await;
+        if p.status == TransferStatus::Running && now_paused {
+            p.status = TransferStatus::Paused;
+            p.speed_bps = 0.0;
+        } else if p.status == TransferStatus::Paused && !now_paused {
+            p.status = TransferStatus::Running;
+            h.resume_notify.notify_waiters();
+        }
+        Ok(now_paused)
+    }
+
+    /// 清理已完成、已取消或已失败的历史任务。
+    pub async fn clear_finished(&self) {
+        let mut map = self.tasks.lock().await;
+        let mut order = self.order.lock().await;
+        let mut keep = Vec::new();
+        for id in order.drain(..) {
+            let remove = if let Some(h) = map.get(&id) {
+                matches!(
+                    h.progress.lock().await.status,
+                    TransferStatus::Completed | TransferStatus::Cancelled | TransferStatus::Failed
+                )
+            } else {
+                true
+            };
+            if remove {
+                map.remove(&id);
+            } else {
+                keep.push(id);
+            }
+        }
+        *order = keep;
+    }
+
+    /// 将本地文件上传任务加入队列。
+    pub async fn enqueue_upload<F>(
+        &self,
+        session_id: String,
+        client: SftpClient,
+        local_path: PathBuf,
+        remote_path: String,
+        policy: ConflictPolicy,
+        on_progress: F,
+    ) -> RtermResult<TransferProgress>
+    where
+        F: Fn(TransferProgress) + Send + Sync + 'static,
+    {
+        let total_bytes = tokio::fs::metadata(&local_path)
+            .await
+            .map_err(|e| RtermError::Sftp(format!("无法读取本地文件 ({})：{e}", local_path.display())))?
+            .len();
+        let file_name = local_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| remote_path.clone());
+
+        let id = Uuid::new_v4().to_string();
+        let init = TransferProgress {
+            id: id.clone(),
+            session_id,
+            file_name,
+            local_path: local_path.display().to_string(),
+            remote_path: remote_path.clone(),
+            direction: TransferDirection::Upload,
+            status: TransferStatus::Pending,
+            total_bytes,
+            transferred_bytes: 0,
+            speed_bps: 0.0,
+            resumed_from_offset: 0,
+            error: None,
+        };
+
+        let handle = TaskHandle {
+            progress: Arc::new(Mutex::new(init.clone())),
+            paused: Arc::new(AtomicBool::new(false)),
+            resume_notify: Arc::new(Notify::new()),
+            cancel: CancellationToken::new(),
+        };
+        let progress_arc = Arc::clone(&handle.progress);
+        let paused_arc = Arc::clone(&handle.paused);
+        let resume_arc = Arc::clone(&handle.resume_notify);
+        let cancel = handle.cancel.clone();
+        let sem = Arc::clone(&*self.semaphore.lock().await);
+        let limit = Arc::clone(&self.speed_limit_bps);
+
+        self.tasks.lock().await.insert(id.clone(), handle);
+        self.order.lock().await.push(id);
+
+        let cb = Arc::new(on_progress);
+        cb(init.clone());
+
+        tokio::spawn(async move {
+            let _permit = tokio::select! {
+                _ = cancel.cancelled() => {
+                    update_terminal_state(&progress_arc, TransferStatus::Cancelled, None, &cb).await;
+                    return;
+                }
+                p = sem.acquire_owned() => match p {
+                    Ok(p) => p,
+                    Err(_) => return,
+                }
+            };
+
+            let res = run_upload_task(
+                client,
+                &local_path,
+                &remote_path,
+                total_bytes,
+                policy,
+                &progress_arc,
+                &paused_arc,
+                &resume_arc,
+                &cancel,
+                &limit,
+                &cb,
+            )
+            .await;
+
+            match res {
+                Ok(()) => update_terminal_state(&progress_arc, TransferStatus::Completed, None, &cb).await,
+                Err(RtermError::Cancelled) => {
+                    update_terminal_state(&progress_arc, TransferStatus::Cancelled, None, &cb).await
+                }
+                Err(e) => {
+                    update_terminal_state(&progress_arc, TransferStatus::Failed, Some(e.to_string()), &cb)
+                        .await
+                }
+            }
+        });
+
+        Ok(init)
+    }
+
+    /// 将远端文件下载任务加入队列。
+    pub async fn enqueue_download<F>(
+        &self,
+        session_id: String,
+        client: SftpClient,
+        remote_path: String,
+        local_path: PathBuf,
+        policy: ConflictPolicy,
+        on_progress: F,
+    ) -> RtermResult<TransferProgress>
+    where
+        F: Fn(TransferProgress) + Send + Sync + 'static,
+    {
+        let meta = client
+            .raw()
+            .metadata(&remote_path)
+            .await
+            .map_err(|e| RtermError::Sftp(format!("无法读取远端文件 ({remote_path})：{e}")))?;
+        let total_bytes = meta.size.unwrap_or(0);
+        let file_name = Path::new(&remote_path)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| remote_path.clone());
+
+        let id = Uuid::new_v4().to_string();
+        let init = TransferProgress {
+            id: id.clone(),
+            session_id,
+            file_name,
+            local_path: local_path.display().to_string(),
+            remote_path: remote_path.clone(),
+            direction: TransferDirection::Download,
+            status: TransferStatus::Pending,
+            total_bytes,
+            transferred_bytes: 0,
+            speed_bps: 0.0,
+            resumed_from_offset: 0,
+            error: None,
+        };
+
+        let handle = TaskHandle {
+            progress: Arc::new(Mutex::new(init.clone())),
+            paused: Arc::new(AtomicBool::new(false)),
+            resume_notify: Arc::new(Notify::new()),
+            cancel: CancellationToken::new(),
+        };
+        let progress_arc = Arc::clone(&handle.progress);
+        let paused_arc = Arc::clone(&handle.paused);
+        let resume_arc = Arc::clone(&handle.resume_notify);
+        let cancel = handle.cancel.clone();
+        let sem = Arc::clone(&*self.semaphore.lock().await);
+        let limit = Arc::clone(&self.speed_limit_bps);
+
+        self.tasks.lock().await.insert(id.clone(), handle);
+        self.order.lock().await.push(id);
+
+        let cb = Arc::new(on_progress);
+        cb(init.clone());
+
+        tokio::spawn(async move {
+            let _permit = tokio::select! {
+                _ = cancel.cancelled() => {
+                    update_terminal_state(&progress_arc, TransferStatus::Cancelled, None, &cb).await;
+                    return;
+                }
+                p = sem.acquire_owned() => match p {
+                    Ok(p) => p,
+                    Err(_) => return,
+                }
+            };
+
+            let res = run_download_task(
+                client,
+                &remote_path,
+                &local_path,
+                total_bytes,
+                policy,
+                &progress_arc,
+                &paused_arc,
+                &resume_arc,
+                &cancel,
+                &limit,
+                &cb,
+            )
+            .await;
+
+            match res {
+                Ok(()) => update_terminal_state(&progress_arc, TransferStatus::Completed, None, &cb).await,
+                Err(RtermError::Cancelled) => {
+                    update_terminal_state(&progress_arc, TransferStatus::Cancelled, None, &cb).await
+                }
+                Err(e) => {
+                    update_terminal_state(&progress_arc, TransferStatus::Failed, Some(e.to_string()), &cb)
+                        .await
+                }
+            }
+        });
+
+        Ok(init)
+    }
+}
+
+async fn update_terminal_state<F>(
+    progress: &Arc<Mutex<TransferProgress>>,
+    status: TransferStatus,
+    error: Option<String>,
+    cb: &Arc<F>,
+) where
+    F: Fn(TransferProgress) + Send + Sync + 'static,
+{
+    let snap = {
+        let mut p = progress.lock().await;
+        p.status = status;
+        p.speed_bps = 0.0;
+        p.error = error;
+        if status == TransferStatus::Completed {
+            p.transferred_bytes = p.total_bytes;
+        }
+        p.clone()
+    };
+    cb(snap);
+}
+
+async fn wait_if_paused(
+    paused: &AtomicBool,
+    resume_notify: &Notify,
+    cancel: &CancellationToken,
+) -> RtermResult<()> {
+    while paused.load(Ordering::Relaxed) {
+        tokio::select! {
+            _ = cancel.cancelled() => return Err(RtermError::Cancelled),
+            _ = resume_notify.notified() => {}
+        }
+    }
+    if cancel.is_cancelled() {
+        return Err(RtermError::Cancelled);
+    }
+    Ok(())
+}
+
+async fn throttle(limit_bps: &AtomicU64, chunk_len: usize, elapsed: Duration) {
+    let limit = limit_bps.load(Ordering::Relaxed);
+    if limit == 0 {
+        return;
+    }
+    let expected = Duration::from_secs_f64(chunk_len as f64 / limit as f64);
+    if expected > elapsed {
+        tokio::time::sleep(expected - elapsed).await;
+    }
+}
+
+async fn blake3_tail_local(file: &mut LocalFile, end_offset: u64) -> RtermResult<blake3::Hash> {
+    let win = end_offset.min(RESUME_HASH_WINDOW);
+    let start = end_offset - win;
+    file.seek(SeekFrom::Start(start)).await?;
+    let mut buf = vec![0u8; win as usize];
+    file.read_exact(&mut buf).await?;
+    Ok(blake3::hash(&buf))
+}
+
+async fn blake3_tail_remote<R>(file: &mut R, end_offset: u64) -> RtermResult<blake3::Hash>
+where
+    R: AsyncReadExt + AsyncSeekExt + Unpin,
+{
+    let win = end_offset.min(RESUME_HASH_WINDOW);
+    let start = end_offset - win;
+    file.seek(SeekFrom::Start(start))
+        .await
+        .map_err(|e| RtermError::Sftp(format!("远端断点 seek 失败：{e}")))?;
+    let mut buf = vec![0u8; win as usize];
+    file.read_exact(&mut buf)
+        .await
+        .map_err(|e| RtermError::Sftp(format!("读取远端校验窗口失败：{e}")))?;
+    Ok(blake3::hash(&buf))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_upload_task<F>(
+    client: SftpClient,
+    local_path: &Path,
+    remote_path: &str,
+    total_bytes: u64,
+    policy: ConflictPolicy,
+    progress: &Arc<Mutex<TransferProgress>>,
+    paused: &AtomicBool,
+    resume_notify: &Notify,
+    cancel: &CancellationToken,
+    limit_bps: &AtomicU64,
+    cb: &Arc<F>,
+) -> RtermResult<()>
+where
+    F: Fn(TransferProgress) + Send + Sync + 'static,
+{
+    let mut local = LocalFile::open(local_path).await?;
+    let sftp = client.raw();
+    let mut offset = 0u64;
+
+    if policy == ConflictPolicy::ResumeOrOverwrite
+        && let Ok(rmeta) = sftp.metadata(remote_path).await
+    {
+        let existing = rmeta.size.unwrap_or(0);
+        if existing > 0 && existing < total_bytes {
+            if let Ok(mut rf) = sftp.open_with_flags(remote_path, OpenFlags::READ).await {
+                if let (Ok(lh), Ok(rh)) = (
+                    blake3_tail_local(&mut local, existing).await,
+                    blake3_tail_remote(&mut rf, existing).await,
+                ) && lh == rh
+                {
+                    offset = existing;
+                }
+                let _ = rf.shutdown().await;
+            }
+        }
+    }
+
+    let mut remote = if offset > 0 {
+        let mut f = sftp
+            .open_with_flags(remote_path, OpenFlags::WRITE | OpenFlags::CREATE)
+            .await
+            .map_err(|e| RtermError::Sftp(format!("续传打开远端文件失败：{e}")))?;
+        f.seek(SeekFrom::Start(offset))
+            .await
+            .map_err(|e| RtermError::Sftp(format!("续传定位远端偏移失败：{e}")))?;
+        local.seek(SeekFrom::Start(offset)).await?;
+        f
+    } else {
+        local.seek(SeekFrom::Start(0)).await?;
+        sftp.open_with_flags(
+            remote_path,
+            OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE,
+        )
+        .await
+        .map_err(|e| RtermError::Sftp(format!("打开远端目标文件失败：{e}")))?
+    };
+
+    {
+        let mut p = progress.lock().await;
+        p.status = TransferStatus::Running;
+        p.resumed_from_offset = offset;
+        p.transferred_bytes = offset;
+        cb(p.clone());
+    }
+
+    let mut buf = vec![0u8; CHUNK_SIZE];
+    let mut transferred = offset;
+    let started = Instant::now();
+    let mut last_emit = Instant::now();
+
+    loop {
+        wait_if_paused(paused, resume_notify, cancel).await?;
+        let tick = Instant::now();
+        let n = local.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        remote
+            .write_all(&buf[..n])
+            .await
+            .map_err(|e| RtermError::Sftp(format!("写入远端分片失败：{e}")))?;
+        transferred += n as u64;
+        throttle(limit_bps, n, tick.elapsed()).await;
+
+        if last_emit.elapsed() >= Duration::from_millis(100) || transferred == total_bytes {
+            let secs = started.elapsed().as_secs_f64().max(0.001);
+            let speed = (transferred - offset) as f64 / secs;
+            let snap = {
+                let mut p = progress.lock().await;
+                p.transferred_bytes = transferred;
+                p.speed_bps = speed;
+                p.clone()
+            };
+            cb(snap);
+            last_emit = Instant::now();
+        }
+    }
+
+    remote
+        .flush()
+        .await
+        .map_err(|e| RtermError::Sftp(format!("刷新远端文件失败：{e}")))?;
+    remote
+        .shutdown()
+        .await
+        .map_err(|e| RtermError::Sftp(format!("关闭远端文件句柄失败：{e}")))?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_download_task<F>(
+    client: SftpClient,
+    remote_path: &str,
+    local_path: &Path,
+    total_bytes: u64,
+    policy: ConflictPolicy,
+    progress: &Arc<Mutex<TransferProgress>>,
+    paused: &AtomicBool,
+    resume_notify: &Notify,
+    cancel: &CancellationToken,
+    limit_bps: &AtomicU64,
+    cb: &Arc<F>,
+) -> RtermResult<()>
+where
+    F: Fn(TransferProgress) + Send + Sync + 'static,
+{
+    let sftp = client.raw();
+    if let Some(parent) = local_path.parent() {
+        let _ = tokio::fs::create_dir_all(parent).await;
+    }
+
+    let mut remote = sftp
+        .open_with_flags(remote_path, OpenFlags::READ)
+        .await
+        .map_err(|e| RtermError::Sftp(format!("打开远端源文件失败：{e}")))?;
+
+    let mut offset = 0u64;
+    if policy == ConflictPolicy::ResumeOrOverwrite
+        && let Ok(lmeta) = tokio::fs::metadata(local_path).await
+    {
+        let existing = lmeta.len();
+        if existing > 0 && existing < total_bytes {
+            let mut lf = LocalFile::open(local_path).await?;
+            if let (Ok(lh), Ok(rh)) = (
+                blake3_tail_local(&mut lf, existing).await,
+                blake3_tail_remote(&mut remote, existing).await,
+            ) && lh == rh
+            {
+                offset = existing;
+            }
+        }
+    }
+
+    let mut local = if offset > 0 {
+        let mut f = LocalOpenOptions::new()
+            .write(true)
+            .create(true)
+            .open(local_path)
+            .await?;
+        f.seek(SeekFrom::Start(offset)).await?;
+        remote
+            .seek(SeekFrom::Start(offset))
+            .await
+            .map_err(|e| RtermError::Sftp(format!("远端下载续传 seek 失败：{e}")))?;
+        f
+    } else {
+        remote
+            .seek(SeekFrom::Start(0))
+            .await
+            .map_err(|e| RtermError::Sftp(format!("远端下载重置偏移失败：{e}")))?;
+        LocalOpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(local_path)
+            .await?
+    };
+
+    {
+        let mut p = progress.lock().await;
+        p.status = TransferStatus::Running;
+        p.resumed_from_offset = offset;
+        p.transferred_bytes = offset;
+        cb(p.clone());
+    }
+
+    let mut buf = vec![0u8; CHUNK_SIZE];
+    let mut transferred = offset;
+    let started = Instant::now();
+    let mut last_emit = Instant::now();
+
+    loop {
+        wait_if_paused(paused, resume_notify, cancel).await?;
+        let tick = Instant::now();
+        let n = remote
+            .read(&mut buf)
+            .await
+            .map_err(|e| RtermError::Sftp(format!("读取远端分片失败：{e}")))?;
+        if n == 0 {
+            break;
+        }
+        local.write_all(&buf[..n]).await?;
+        transferred += n as u64;
+        throttle(limit_bps, n, tick.elapsed()).await;
+
+        if last_emit.elapsed() >= Duration::from_millis(100) || transferred == total_bytes {
+            let secs = started.elapsed().as_secs_f64().max(0.001);
+            let speed = (transferred - offset) as f64 / secs;
+            let snap = {
+                let mut p = progress.lock().await;
+                p.transferred_bytes = transferred;
+                p.speed_bps = speed;
+                p.clone()
+            };
+            cb(snap);
+            last_emit = Instant::now();
+        }
+    }
+
+    local.flush().await?;
+    let _ = remote.shutdown().await;
+    Ok(())
+}

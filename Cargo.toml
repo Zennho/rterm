@@ -1,0 +1,50 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/rterm-core",
+    "crates/rterm-x11",
+    "crates/rterm-monitor",
+    "crates/rterm-auth",
+    "crates/rterm-sftp",
+    "crates/rterm-ssh",
+    "apps/rterm-desktop/src-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+rterm-core = { path = "crates/rterm-core" }
+rterm-x11 = { path = "crates/rterm-x11" }
+rterm-monitor = { path = "crates/rterm-monitor" }
+rterm-auth = { path = "crates/rterm-auth" }
+rterm-sftp = { path = "crates/rterm-sftp" }
+rterm-ssh = { path = "crates/rterm-ssh" }
+
+# 核心异步与协议栈
+tokio = { version = "1", features = ["full"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+russh = "0.67.1"
+russh-sftp = "4.0.0"
+
+# 序列化与错误处理
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+async-trait = "0.1"
+
+# 安全与密码学辅助
+zeroize = { version = "1.8", features = ["derive"] }
+blake3 = "1.5"
+hex = "0.4"
+getrandom = "0.3"
+
+# 通用工具
+uuid = { version = "1", features = ["v4", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+dirs = "6"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tempfile = "3"

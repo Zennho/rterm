@@ -1,0 +1,166 @@
+/* rterm 设计变量系统 —— 精密工程终端仪表 (Precision Telemetry Terminal)
+   默认启用深色冷石墨主题，支持通过 [data-theme="light"] 切换专业工程浅灰主题。 */
+
+:root,
+[data-theme="dark"] {
+  color-scheme: dark;
+
+  /* 三档不透明冷石墨表面层级 */
+  --color-bg: #0c0f14;
+  --color-surface: #131720;
+  --color-surface-2: #1b212d;
+  --color-surface-3: #242c3b;
+  --color-terminal-bg: #0b0e13;
+  --color-terminal-bar: #10141c;
+
+  /* 文字层级 */
+  --color-text: #e6edf7;
+  --color-text-secondary: #a8b3c7;
+  --color-muted: #76849b;
+
+  /* 分隔线与微光 */
+  --color-line: oklch(100% 0 0 / 0.09);
+  --color-line-strong: oklch(100% 0 0 / 0.16);
+  --color-line-subtle: oklch(100% 0 0 / 0.055);
+  --highlight: inset 0 1px 0 oklch(100% 0 0 / 0.06);
+
+  /* 主色与语义色（oklch 调校，确保高对比度与克制饱和） */
+  --color-primary: oklch(76% 0.13 195);
+  --color-primary-hover: oklch(81% 0.125 195);
+  --color-primary-ink: #071318;
+  --color-primary-soft: oklch(76% 0.13 195 / 0.14);
+
+  --color-accent: oklch(74% 0.14 255);
+  --color-accent-soft: oklch(74% 0.14 255 / 0.15);
+
+  /* X11 转发专属语义色（琥珀橙） */
+  --color-x11: oklch(79% 0.15 72);
+  --color-x11-soft: oklch(79% 0.15 72 / 0.15);
+
+  --color-success: oklch(74% 0.15 152);
+  --color-success-soft: oklch(74% 0.15 152 / 0.14);
+  --color-warning: oklch(80% 0.15 80);
+  --color-warning-soft: oklch(80% 0.15 80 / 0.15);
+  --color-danger: oklch(66% 0.19 25);
+  --color-danger-soft: oklch(66% 0.19 25 / 0.15);
+
+  /* 终端画布固定色（深浅主题均可保持终端清晰度） */
+  --term-fg: #dde6f2;
+  --term-muted: #7a88a0;
+  --term-cyan: #5ed7d3;
+  --term-blue: #7aa8ff;
+  --term-green: #6ad38f;
+  --term-amber: #f0b45b;
+  --term-red: #f17c7c;
+  --term-purple: #b89bff;
+
+  /* 阴影（深色以细边与轻环境影分层） */
+  --shadow-sm: 0 1px 2px oklch(0% 0 0 / 0.35), 0 2px 6px oklch(0% 0 0 / 0.2);
+  --shadow-md: 0 6px 18px oklch(0% 0 0 / 0.38), 0 16px 36px oklch(0% 0 0 / 0.3);
+  --shadow-lg: 0 4px 12px oklch(0% 0 0 / 0.35), 0 24px 64px -8px oklch(0% 0 0 / 0.65);
+
+  /* 遮罩与玻璃态 */
+  --backdrop: oklch(8% 0.015 260 / 0.68);
+  --scrollbar-thumb: oklch(100% 0 0 / 0.14);
+  --scrollbar-thumb-hover: oklch(100% 0 0 / 0.24);
+}
+
+[data-theme="light"] {
+  color-scheme: light;
+
+  --color-bg: #f3f5f8;
+  --color-surface: #ffffff;
+  --color-surface-2: #eaeff5;
+  --color-surface-3: #dde4ee;
+  --color-terminal-bg: #11161f;
+  --color-terminal-bar: #171d28;
+
+  --color-text: #141923;
+  --color-text-secondary: #435066;
+  --color-muted: #617087;
+
+  --color-line: oklch(25% 0.02 255 / 0.11);
+  --color-line-strong: oklch(25% 0.02 255 / 0.2);
+  --color-line-subtle: oklch(25% 0.02 255 / 0.06);
+  --highlight: inset 0 1px 0 oklch(100% 0 0 / 0.72);
+
+  --color-primary: oklch(50% 0.125 202);
+  --color-primary-hover: oklch(44% 0.13 202);
+  --color-primary-ink: #ffffff;
+  --color-primary-soft: oklch(50% 0.125 202 / 0.11);
+
+  --color-accent: oklch(49% 0.16 258);
+  --color-accent-soft: oklch(49% 0.16 258 / 0.11);
+
+  --color-x11: oklch(56% 0.155 62);
+  --color-x11-soft: oklch(68% 0.16 68 / 0.14);
+
+  --color-success: oklch(48% 0.14 152);
+  --color-success-soft: oklch(56% 0.14 152 / 0.12);
+  --color-warning: oklch(55% 0.14 75);
+  --color-warning-soft: oklch(72% 0.15 78 / 0.16);
+  --color-danger: oklch(52% 0.19 25);
+  --color-danger-soft: oklch(55% 0.19 25 / 0.11);
+
+  --shadow-sm: 0 1px 2px oklch(20% 0.02 255 / 0.06), 0 2px 6px oklch(20% 0.02 255 / 0.04);
+  --shadow-md: 0 6px 16px oklch(20% 0.02 255 / 0.08), 0 12px 28px oklch(20% 0.02 255 / 0.07);
+  --shadow-lg: 0 4px 12px oklch(20% 0.02 255 / 0.1), 0 24px 60px -10px oklch(20% 0.02 255 / 0.22);
+
+  --backdrop: oklch(18% 0.02 255 / 0.38);
+  --scrollbar-thumb: oklch(25% 0.02 255 / 0.18);
+  --scrollbar-thumb-hover: oklch(25% 0.02 255 / 0.3);
+}
+
+:root {
+  /* 跨平台字体栈 */
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Segoe UI Variable", "Microsoft YaHei UI", system-ui, sans-serif;
+  --font-mono: "SF Mono", "JetBrains Mono", Menlo, Consolas, "Cascadia Mono", ui-monospace, monospace;
+
+  /* 高密度桌面字号尺度 */
+  --text-2xs: 11px;
+  --text-xs: 12px;
+  --text-sm: 13px;
+  --text-md: 14px;
+  --text-lg: 16px;
+  --text-xl: 20px;
+
+  /* 4 / 8 倍数间距 */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-7: 32px;
+
+  /* 圆角 */
+  --radius-xs: 4px;
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 12px;
+  --radius-full: 999px;
+
+  /* 动效三档 */
+  --dur-fast: 120ms;
+  --dur: 200ms;
+  --dur-sheet: 280ms;
+  --ease: cubic-bezier(.22, 1, .36, 1);
+  --ease-sheet: cubic-bezier(.32, .72, 0, 1);
+  --ease-spring: cubic-bezier(.34, 1.4, .64, 1);
+
+  /* 布局常量 */
+  --topbar-h: 38px;
+  --statusbar-h: 24px;
+  --rail-w: 44px;
+  --sidebar-w: 248px;
+  --monitor-w: 312px;
+  --term-font-size: 12.5px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --dur-fast: 0ms;
+    --dur: 0ms;
+    --dur-sheet: 0ms;
+  }
+}

@@ -1,0 +1,20 @@
+[package]
+name = "rterm-auth"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "rterm 多认证调度器：6 类认证回退链、known_hosts 校验、跨平台 SSH Agent 与 Ed25519 Vault 密钥管理"
+
+[dependencies]
+rterm-core.workspace = true
+russh.workspace = true
+serde.workspace = true
+tokio.workspace = true
+async-trait.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+dirs.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

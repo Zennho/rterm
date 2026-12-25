@@ -1,0 +1,437 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark" data-platform="macos">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="dsh-design" content="desktop 1280x800" />
+  <title>rterm · 全平台 Rust SSH 客户端原型</title>
+  <link rel="stylesheet" href="tokens.css" />
+  <link rel="stylesheet" href="app.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- 顶部标题栏、会话标签与布局控制 -->
+    <header class="topbar">
+      <div class="win-mac-controls" aria-hidden="true">
+        <span class="mac-dot close"></span>
+        <span class="mac-dot min"></span>
+        <span class="mac-dot max"></span>
+      </div>
+
+      <div class="brand-mark">
+        <span class="brand-glyph">&gt;_</span>
+        <span class="brand-name">rterm</span>
+      </div>
+
+      <div class="tabs-strip" id="tabs-strip" role="tablist" aria-label="会话标签"></div>
+
+      <div class="topbar-actions">
+        <button class="tb-btn icon-only" id="btn-new-host" title="新建主机连接">
+          <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+        </button>
+        <button class="tb-btn" id="btn-cmdk" title="命令面板 (⌘K)">
+          <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+          <span class="kbd-hint">⌘K</span>
+        </button>
+
+        <span class="topbar-sep"></span>
+
+        <button class="tb-btn x11-pill" id="btn-x11-demo" title="启动或查看 X11 图形转发通道">
+          <span class="pulse-ring"></span>
+          <span id="x11-pill-label">X11 试运行</span>
+        </button>
+        <button class="tb-btn" id="btn-toggle-split" title="切换左右分屏">
+          <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M12 4v16"/></svg>
+          <span>分屏</span>
+        </button>
+        <button class="tb-btn active" id="btn-toggle-sftp" title="显示或隐藏双栏 SFTP">
+          <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
+          <span>SFTP</span>
+        </button>
+        <button class="tb-btn active" id="btn-toggle-monitor" title="显示或隐藏性能监控">
+          <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M3 13h4l2.5-6 4 10 2.5-4H21"/></svg>
+          <span>监控</span>
+        </button>
+
+        <span class="topbar-sep"></span>
+
+        <button class="tb-btn icon-only" id="btn-toggle-platform" title="切换 macOS / Windows 窗框风格">
+          <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8M12 17v4"/></svg>
+        </button>
+        <button class="tb-btn icon-only" id="btn-toggle-theme" title="切换深色 / 浅色主题">
+          <svg class="ico ico-sm" id="theme-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/></svg>
+        </button>
+      </div>
+
+      <div class="win-pc-controls" aria-hidden="true">
+        <button class="win-pc-btn" tabindex="-1"><svg width="10" height="10" viewBox="0 0 10 10"><path d="M1 5h8" stroke="currentColor" stroke-width="1.1"/></svg></button>
+        <button class="win-pc-btn" tabindex="-1"><svg width="10" height="10" viewBox="0 0 10 10"><rect x="1.5" y="1.5" width="7" height="7" fill="none" stroke="currentColor" stroke-width="1.1"/></svg></button>
+        <button class="win-pc-btn close" tabindex="-1"><svg width="10" height="10" viewBox="0 0 10 10"><path d="M1.5 1.5l7 7m0-7l-7 7" stroke="currentColor" stroke-width="1.1"/></svg></button>
+      </div>
+    </header>
+
+    <!-- 主体三栏容器 -->
+    <div class="main-body">
+      <!-- 最左侧活动栏 -->
+      <nav class="activity-rail" aria-label="主导航">
+        <button class="rail-btn active" data-view="workspace" title="终端工作台">
+          <svg class="ico ico-lg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 9 3 3-3 3M13 15h4"/></svg>
+        </button>
+        <button class="rail-btn" data-view="vault" title="密钥与凭据库 (Vault)">
+          <svg class="ico ico-lg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round"><path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0 3 3L22 7l-3-3"/></svg>
+        </button>
+        <button class="rail-btn" data-view="tunnels" title="X11 与端口转发">
+          <svg class="ico ico-lg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round"><circle cx="6" cy="6" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="18" cy="18" r="2.5"/><path d="M8.5 6h7M6 8.5v5a4.5 4.5 0 0 0 4.5 4.5h5"/></svg>
+          <span class="rail-badge" id="rail-x11-badge" style="display:none"></span>
+        </button>
+        <div class="rail-spacer"></div>
+        <button class="rail-btn" data-view="settings" title="系统设置">
+          <svg class="ico ico-lg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 .99-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51.99H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+        </button>
+      </nav>
+
+      <!-- 左侧主机资产树（在工作台视图常驻） -->
+      <aside class="host-sidebar" id="host-sidebar">
+        <div class="sidebar-header">
+          <span class="sidebar-title">主机资产 (<span id="host-count">5</span>)</span>
+          <button class="btn ghost sm" id="btn-sidebar-add">+ 新建</button>
+        </div>
+
+        <div class="sidebar-search-wrap">
+          <div class="search-input-box">
+            <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+            <input class="search-input" id="host-search" type="text" placeholder="搜索主机、IP 或分组…" />
+          </div>
+          <div class="filter-chips" id="host-filters">
+            <button class="chip active" data-filter="all">全部</button>
+            <button class="chip" data-filter="x11">X11</button>
+            <button class="chip" data-filter="agent">Agent</button>
+            <button class="chip" data-filter="fido2">FIDO2</button>
+            <button class="chip" data-filter="certificate">证书</button>
+          </div>
+        </div>
+
+        <div class="host-list" id="host-list"></div>
+
+        <div class="sidebar-env">
+          <div class="env-row">
+            <span class="env-label">
+              <span class="status-dot online"></span>
+              SSH Agent
+            </span>
+            <span class="env-val" id="env-agent-val">3 keys · 已就绪</span>
+          </div>
+          <div class="env-row">
+            <span class="env-label">
+              <span class="status-dot" style="background:var(--color-x11)"></span>
+              本地 X Server
+            </span>
+            <span class="env-val warn" id="env-x11-val">XQuartz :0</span>
+          </div>
+        </div>
+      </aside>
+
+      <!-- 右侧视图切换区 -->
+      <main class="workspace-area">
+        <!-- 视图 1：核心终端 + SFTP + 监控工作台 -->
+        <section class="view-pane active" id="view-workspace">
+          <div class="center-column">
+            <div class="terminal-section">
+              <div class="terminal-split" id="terminal-split"></div>
+            </div>
+
+            <!-- 底部双栏 SFTP 面板 -->
+            <section class="sftp-drawer" id="sftp-drawer" aria-label="双栏 SFTP 文件管理器">
+              <div class="sftp-topbar">
+                <div class="sftp-title-group">
+                  <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
+                  <span>SFTP 双栏传输</span>
+                  <span class="badge ok" id="sftp-channel-badge">通道复用 · 并发 3</span>
+                </div>
+                <div class="sftp-actions">
+                  <button class="btn ghost sm" id="sftp-new-dir">新建目录</button>
+                  <button class="btn ghost sm" id="sftp-chmod">改权限</button>
+                  <button class="btn ghost sm" id="sftp-maximize">展开</button>
+                  <button class="btn ghost icon" id="sftp-close" title="折叠 SFTP 面板">
+                    <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="m6 9 6 6 6-6"/></svg>
+                  </button>
+                </div>
+              </div>
+
+              <div class="sftp-dual">
+                <div class="sftp-pane">
+                  <div class="sftp-pane-head">
+                    <span class="sftp-side-tag">本地</span>
+                    <button class="btn ghost icon" id="local-up" title="上级目录" style="width:22px;height:22px">
+                      <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M12 19V5m0 0-6 6m6-6 6 6"/></svg>
+                    </button>
+                    <span class="sftp-path" id="local-path"></span>
+                  </div>
+                  <div class="sftp-table-wrap">
+                    <table class="sftp-table">
+                      <thead>
+                        <tr>
+                          <th>名称</th>
+                          <th style="width:62px">大小</th>
+                          <th style="width:88px">修改时间</th>
+                        </tr>
+                      </thead>
+                      <tbody id="local-tbody"></tbody>
+                    </table>
+                  </div>
+                </div>
+
+                <div class="sftp-bridge">
+                  <button class="btn icon" id="sftp-upload" title="上传选中文件到远端">
+                    <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M5 12h14m0 0-5-5m5 5-5 5"/></svg>
+                  </button>
+                  <button class="btn icon" id="sftp-download" title="下载选中文件到本地">
+                    <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M19 12H5m0 0 5-5m-5 5 5 5"/></svg>
+                  </button>
+                </div>
+
+                <div class="sftp-pane">
+                  <div class="sftp-pane-head">
+                    <span class="sftp-side-tag remote">远端</span>
+                    <button class="btn ghost icon" id="remote-up" title="上级目录" style="width:22px;height:22px">
+                      <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M12 19V5m0 0-6 6m6-6 6 6"/></svg>
+                    </button>
+                    <span class="sftp-path" id="remote-path"></span>
+                  </div>
+                  <div class="sftp-table-wrap">
+                    <table class="sftp-table">
+                      <thead>
+                        <tr>
+                          <th>名称</th>
+                          <th style="width:62px">大小</th>
+                          <th style="width:88px">权限</th>
+                        </tr>
+                      </thead>
+                      <tbody id="remote-tbody"></tbody>
+                    </table>
+                  </div>
+                </div>
+              </div>
+
+              <div class="transfer-queue" id="transfer-queue"></div>
+            </section>
+          </div>
+
+          <!-- 右侧实时性能监控侧栏 -->
+          <aside class="monitor-panel" id="monitor-panel" aria-label="实时性能监控">
+            <div class="monitor-head">
+              <div class="monitor-title">
+                <span class="status-dot online" id="mon-live-dot"></span>
+                <span>实时性能监控</span>
+              </div>
+              <div class="monitor-controls">
+                <div class="interval-seg" id="mon-interval-seg">
+                  <button class="interval-btn active" data-sec="1">1s</button>
+                  <button class="interval-btn" data-sec="2">2s</button>
+                  <button class="interval-btn" data-sec="5">5s</button>
+                </div>
+                <button class="btn ghost icon" id="mon-pause-btn" title="暂停/恢复采样" style="width:24px;height:24px">
+                  <svg class="ico ico-sm" id="mon-pause-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M9 5v14M15 5v14"/></svg>
+                </button>
+              </div>
+            </div>
+
+            <div class="monitor-body">
+              <div class="mon-block">
+                <div class="mon-head-row">
+                  <span class="mon-label" id="mon-host-os">-</span>
+                  <span class="badge ok">零侵入 /proc</span>
+                </div>
+                <div class="mon-meta-grid">
+                  <div class="mon-kpi">
+                    <span class="mon-kpi-label">运行时间</span>
+                    <span class="mon-kpi-val" id="mon-uptime">-</span>
+                  </div>
+                  <div class="mon-kpi">
+                    <span class="mon-kpi-label">Load (1/5/15)</span>
+                    <span class="mon-kpi-val" id="mon-load">-</span>
+                  </div>
+                  <div class="mon-kpi">
+                    <span class="mon-kpi-label">RTT 延迟</span>
+                    <span class="mon-kpi-val" id="mon-rtt">-</span>
+                  </div>
+                </div>
+              </div>
+
+              <div class="mon-block">
+                <div class="mon-head-row">
+                  <span class="mon-label">CPU 利用率</span>
+                  <span class="mon-cpu-right">
+                    <span class="mon-big-val" id="mon-cpu-total">0.0%</span>
+                    <span class="mon-sub" id="mon-cpu-split">U 0% · S 0%</span>
+                  </span>
+                </div>
+                <canvas class="mon-canvas" id="canvas-cpu"></canvas>
+                <div class="core-grid" id="core-grid"></div>
+              </div>
+
+              <div class="mon-block">
+                <div class="mon-head-row">
+                  <span class="mon-label">内存 &amp; Swap</span>
+                  <span class="mon-sub" id="mon-mem-summary">-</span>
+                </div>
+                <div class="stacked-bar">
+                  <div class="stacked-seg seg-used" id="mem-seg-used" style="width:0%"></div>
+                  <div class="stacked-seg seg-cache" id="mem-seg-cache" style="width:0%"></div>
+                  <div class="stacked-seg seg-buf" id="mem-seg-buf" style="width:0%"></div>
+                </div>
+                <div class="mem-legend" id="mem-legend"></div>
+              </div>
+
+              <div class="mon-block">
+                <div class="mon-head-row">
+                  <span class="mon-label">网络 RX / TX</span>
+                  <span class="mon-sub" id="mon-net-summary">-</span>
+                </div>
+                <canvas class="mon-canvas" id="canvas-net"></canvas>
+              </div>
+
+              <div class="mon-block">
+                <div class="mon-head-row">
+                  <span class="mon-label">磁盘挂载与 IOPS</span>
+                  <span class="mon-sub">df -Pk</span>
+                </div>
+                <div id="mon-disks" style="display:flex;flex-direction:column;gap:7px"></div>
+              </div>
+
+              <div class="mon-block">
+                <div class="mon-head-row">
+                  <span class="mon-label">Top 进程</span>
+                  <span class="mon-sub">点击表头排序</span>
+                </div>
+                <table class="proc-table">
+                  <thead>
+                    <tr>
+                      <th style="width:44px">PID</th>
+                      <th>命令</th>
+                      <th class="right" style="width:44px"><button class="sort-link active" data-sort="cpu">CPU</button></th>
+                      <th class="right" style="width:44px"><button class="sort-link" data-sort="mem">MEM</button></th>
+                    </tr>
+                  </thead>
+                  <tbody id="mon-procs"></tbody>
+                </table>
+              </div>
+            </div>
+          </aside>
+        </section>
+
+        <!-- 视图 2：密钥与凭据库 (Vault) -->
+        <section class="view-pane" id="view-vault">
+          <div class="page-view">
+            <div class="page-inner" id="vault-content"></div>
+          </div>
+        </section>
+
+        <!-- 视图 3：X11 与端口转发 -->
+        <section class="view-pane" id="view-tunnels">
+          <div class="page-view">
+            <div class="page-inner" id="tunnels-content"></div>
+          </div>
+        </section>
+
+        <!-- 视图 4：系统设置 -->
+        <section class="view-pane" id="view-settings">
+          <div class="page-view">
+            <div class="page-inner" id="settings-content"></div>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <!-- 底部常驻状态栏 -->
+    <footer class="statusbar">
+      <div class="status-group">
+        <span class="status-item mono" id="sb-algo">russh 0.49 · curve25519 · chacha20-poly1305</span>
+        <span class="status-sep"></span>
+        <span class="status-item" id="sb-auth">Agent</span>
+        <span class="status-sep"></span>
+        <span class="status-item clickable" id="sb-x11" title="点击打开 X11 与端口转发诊断">X11 Untrusted</span>
+      </div>
+      <div class="status-group">
+        <span class="status-item mono" id="sb-sftp">SFTP ↓ 48.6 MB/s</span>
+        <span class="status-sep"></span>
+        <span class="status-item mono" id="sb-rtt">14 ms</span>
+        <span class="status-sep"></span>
+        <span class="status-item mono">UTF-8 · LF</span>
+      </div>
+    </footer>
+  </div>
+
+  <!-- 弹层：新建 / 编辑主机与全认证配置 -->
+  <div class="modal-backdrop" id="modal-host" role="dialog" aria-modal="true">
+    <div class="modal-dialog">
+      <div class="modal-head">
+        <h2 class="modal-title" id="host-modal-title">配置主机连接与认证策略</h2>
+        <button class="btn ghost icon" data-close-modal="modal-host" aria-label="关闭">
+          <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
+      <div class="modal-body" id="host-modal-body"></div>
+      <div class="modal-foot">
+        <span class="mon-sub">敏感凭据仅托管于系统密钥链</span>
+        <div style="display:flex;gap:8px;flex-shrink:0">
+          <button class="btn" data-close-modal="modal-host">取消</button>
+          <button class="btn" id="btn-save-host">仅保存</button>
+          <button class="btn primary" id="btn-save-connect">保存并连接</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 弹层：实时 SSH 握手状态机 -->
+  <div class="modal-backdrop" id="modal-connect" role="dialog" aria-modal="true">
+    <div class="modal-dialog narrow">
+      <div class="modal-head">
+        <h2 class="modal-title" id="connect-modal-title">正在建立 SSH 加密会话</h2>
+        <button class="btn ghost icon" data-close-modal="modal-connect" aria-label="关闭">
+          <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
+      <div class="modal-body" id="connect-modal-body"></div>
+      <div class="modal-foot">
+        <span class="mon-sub" id="connect-modal-hint">russh 异步状态机</span>
+        <button class="btn" id="connect-cancel-btn">中止连接</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 弹层：⌘K 快速命令面板 -->
+  <div class="modal-backdrop" id="modal-cmdk" role="dialog" aria-modal="true">
+    <div class="modal-dialog cmdk">
+      <div class="modal-body" style="padding:12px">
+        <div class="search-input-box">
+          <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+          <input class="search-input" id="cmdk-input" type="text" placeholder="搜索主机、切换视图或执行快捷命令…" />
+        </div>
+        <div class="cmdk-list" id="cmdk-list"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 可拖动 X11 远端图形转发模拟浮窗 -->
+  <div class="x11-float" id="x11-float" aria-label="X11 远端转发窗口">
+    <div class="x11-float-head" id="x11-float-handle">
+      <div class="x11-float-title">
+        <span class="pulse-ring"></span>
+        <span id="x11-win-title">xclock — gpu-a100-node-04 (DISPLAY=localhost:10.0)</span>
+      </div>
+      <button class="tab-close" id="x11-float-close" title="关闭窗口并释放 X11 通道" style="color:#d0d8e8">×</button>
+    </div>
+    <div class="x11-float-body" id="x11-float-body"></div>
+    <div class="x11-float-foot">
+      <span id="x11-foot-mode">X11 Untrusted · Cookie Replaced</span>
+      <span id="x11-foot-rtt">14 ms · 28 KB/s</span>
+    </div>
+  </div>
+
+  <div class="toast-stack" id="toast-stack"></div>
+
+  <script src="mock.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

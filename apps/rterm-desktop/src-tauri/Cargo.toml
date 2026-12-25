@@ -1,0 +1,29 @@
+[package]
+name = "rterm-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "rterm Tauri 2 全平台桌面 SSH 客户端"
+
+[features]
+# 启用 custom-protocol 后将 ../dist 静态前端资源内嵌进二进制，避免依赖 localhost:1420
+custom-protocol = ["tauri/custom-protocol"]
+
+[build-dependencies]
+tauri-build = { version = "2.8.1", features = [] }
+
+[dependencies]
+rterm-core.workspace = true
+rterm-auth.workspace = true
+rterm-x11.workspace = true
+rterm-sftp.workspace = true
+rterm-ssh.workspace = true
+tauri = { version = "2.13.1", features = [] }
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+async-trait.workspace = true
+uuid.workspace = true
+dirs.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

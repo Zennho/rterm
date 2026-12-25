@@ -1,0 +1,551 @@
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use rterm_auth::{
+    AgentKeySummary, AuthCallback, default_known_hosts_path, generate_ed25519_keypair,
+    list_agent_identities, list_known_hosts, remove_known_host_line,
+};
+use rterm_core::{
+    AppSettings, AuthChallenge, ChallengeAnswer, ConflictPolicy, HostConfig, HostKeyVerdict,
+    HostMetricsSnapshot, KnownHostRecord, RtermError, RtermResult, RuntimeEnvInfo, SessionEvent,
+    SessionInfo, SftpEntry, TransferProgress, TunnelRule, VaultKeyMeta, X11ChannelStats,
+    X11ProbeResult,
+};
+use rterm_sftp::list_local_dir;
+use rterm_x11::probe_local_x_servers;
+use serde::Serialize;
+use tauri::ipc::{Channel, InvokeResponseBody};
+use tauri::{AppHandle, Emitter, State};
+use tokio::sync::{Mutex, oneshot};
+use uuid::Uuid;
+
+use crate::state::AppState;
+
+/// 推送给前端的二进制 PTY 帧：前 4 字节为小端 `pane_id` 长度，随后为 UTF-8 `pane_id` 与原始终端字节。
+fn encode_pty_frame(pane_id: &str, chunk: &[u8]) -> Vec<u8> {
+    let pid_bytes = pane_id.as_bytes();
+    let mut frame = Vec::with_capacity(4 + pid_bytes.len() + chunk.len());
+    frame.extend_from_slice(&(pid_bytes.len() as u32).to_le_bytes());
+    frame.extend_from_slice(pid_bytes);
+    frame.extend_from_slice(chunk);
+    frame
+}
+
+/// 将 `rterm-auth` 异步质询桥接为 Tauri 事件 + `oneshot` 挂起等待。
+struct TauriAuthCallback {
+    app: AppHandle,
+    session_id: String,
+    pending: Arc<Mutex<HashMap<String, oneshot::Sender<ChallengeAnswer>>>>,
+}
+
+impl TauriAuthCallback {
+    async fn await_challenge(&self, challenge_id: String, challenge: AuthChallenge) -> RtermResult<ChallengeAnswer> {
+        let (tx, rx) = oneshot::channel();
+        self.pending.lock().await.insert(challenge_id.clone(), tx);
+        let _ = self.app.emit(
+            "rterm://event",
+            SessionEvent::ChallengeIssued {
+                session_id: self.session_id.clone(),
+                challenge,
+            },
+        );
+        match rx.await {
+            Ok(ans) => Ok(ans),
+            Err(_) => {
+                self.pending.lock().await.remove(&challenge_id);
+                Err(RtermError::Cancelled)
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl AuthCallback for TauriAuthCallback {
+    async fn on_stage(&self, stage: &str, detail: &str) {
+        let _ = self.app.emit(
+            "rterm://event",
+            SessionEvent::HandshakeStage {
+                session_id: self.session_id.clone(),
+                stage: stage.to_owned(),
+                detail: detail.to_owned(),
+            },
+        );
+    }
+
+    async fn on_host_key(&self, host: &str, port: u16, verdict: HostKeyVerdict) -> RtermResult<bool> {
+        let cid = Uuid::new_v4().to_string();
+        let ans = self
+            .await_challenge(
+                cid.clone(),
+                AuthChallenge::HostKeyConfirm {
+                    challenge_id: cid,
+                    host: host.to_owned(),
+                    port,
+                    verdict,
+                },
+            )
+            .await?;
+        match ans {
+            ChallengeAnswer::HostKeyDecision { trust } => Ok(trust),
+            _ => Ok(false),
+        }
+    }
+
+    async fn on_challenge(&self, challenge: AuthChallenge) -> RtermResult<ChallengeAnswer> {
+        let cid = match &challenge {
+            AuthChallenge::HostKeyConfirm { challenge_id, .. }
+            | AuthChallenge::PasswordPrompt { challenge_id, .. }
+            | AuthChallenge::PassphrasePrompt { challenge_id, .. }
+            | AuthChallenge::KeyboardPrompt { challenge_id, .. }
+            | AuthChallenge::Fido2Touch { challenge_id, .. } => challenge_id.clone(),
+        };
+        self.await_challenge(cid, challenge).await
+    }
+}
+
+/// 统一返回目录路径与列表的响应结构。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DirListing {
+    pub path: String,
+    pub entries: Vec<SftpEntry>,
+}
+
+/* ===== 主机与全局设置 ===== */
+
+#[tauri::command]
+pub fn list_hosts(state: State<'_, AppState>) -> RtermResult<Vec<HostConfig>> {
+    state.config.list_hosts()
+}
+
+#[tauri::command]
+pub fn save_host(state: State<'_, AppState>, host: HostConfig) -> RtermResult<HostConfig> {
+    state.config.upsert_host(host)
+}
+
+#[tauri::command]
+pub fn delete_host(state: State<'_, AppState>, host_id: String) -> RtermResult<()> {
+    state.config.delete_host(&host_id)
+}
+
+#[tauri::command]
+pub fn get_settings(state: State<'_, AppState>) -> RtermResult<AppSettings> {
+    state.config.get_settings()
+}
+
+#[tauri::command]
+pub async fn save_settings(state: State<'_, AppState>, settings: AppSettings) -> RtermResult<AppSettings> {
+    state.transfers.set_concurrency(settings.sftp_concurrency).await;
+    state.transfers.set_speed_limit(settings.sftp_speed_limit_bps);
+    state.config.save_settings(settings)
+}
+
+/* ===== 会话、握手与零 JSON 开销二进制终端流 ===== */
+
+#[tauri::command]
+pub async fn connect_session(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    host_id: String,
+    cols: u32,
+    rows: u32,
+    pty_channel: Channel<InvokeResponseBody>,
+) -> RtermResult<SessionInfo> {
+    let host = state
+        .config
+        .get_host(&host_id)?
+        .ok_or_else(|| RtermError::NotFound(format!("未找到主机配置：{host_id}")))?;
+    let all_hosts = state.config.list_hosts()?;
+
+    let event_app = app.clone();
+    let cb = Arc::new(TauriAuthCallback {
+        app,
+        session_id: host_id.clone(),
+        pending: Arc::clone(&state.pending_challenges),
+    });
+
+    state
+        .sessions
+        .connect_host(
+            host,
+            &all_hosts,
+            Arc::clone(&state.secrets),
+            cb,
+            move |evt| {
+                let _ = event_app.emit("rterm://event", evt);
+            },
+            move |_sid, pane_id, chunk| {
+                let frame = encode_pty_frame(&pane_id, &chunk);
+                let _ = pty_channel.send(InvokeResponseBody::Raw(frame));
+            },
+            cols,
+            rows,
+            None,
+        )
+        .await
+}
+
+#[tauri::command]
+pub async fn respond_challenge(
+    state: State<'_, AppState>,
+    challenge_id: String,
+    answer: ChallengeAnswer,
+) -> RtermResult<()> {
+    if let Some(tx) = state.pending_challenges.lock().await.remove(&challenge_id) {
+        let _ = tx.send(answer);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn disconnect_session(state: State<'_, AppState>, session_id: String) -> RtermResult<()> {
+    state.sessions.disconnect(&session_id).await
+}
+
+#[tauri::command]
+pub async fn open_split_pty(
+    state: State<'_, AppState>,
+    session_id: String,
+    pane_id: String,
+    cols: u32,
+    rows: u32,
+    pty_channel: Channel<InvokeResponseBody>,
+) -> RtermResult<()> {
+    let session = state.sessions.get_session(&session_id).await?;
+    let cb = Arc::new(move |_sid: String, pid: String, chunk: Vec<u8>| {
+        let frame = encode_pty_frame(&pid, &chunk);
+        let _ = pty_channel.send(InvokeResponseBody::Raw(frame));
+    });
+    state
+        .sessions
+        .open_pty_pane_internal(&session, pane_id, cols, rows, cb)
+        .await
+}
+
+#[tauri::command]
+pub async fn close_split_pty(
+    state: State<'_, AppState>,
+    session_id: String,
+    pane_id: String,
+) -> RtermResult<()> {
+    state.sessions.close_pty_pane(&session_id, &pane_id).await
+}
+
+#[tauri::command]
+pub async fn terminal_write(
+    state: State<'_, AppState>,
+    session_id: String,
+    pane_id: String,
+    data: Vec<u8>,
+) -> RtermResult<()> {
+    state.sessions.write_terminal(&session_id, &pane_id, &data).await
+}
+
+#[tauri::command]
+pub async fn terminal_resize(
+    state: State<'_, AppState>,
+    session_id: String,
+    pane_id: String,
+    cols: u32,
+    rows: u32,
+) -> RtermResult<()> {
+    state
+        .sessions
+        .resize_terminal(&session_id, &pane_id, cols, rows)
+        .await
+}
+
+/* ===== SFTP 双栏与并发传输队列 ===== */
+
+#[tauri::command]
+pub fn sftp_list_local(path: Option<String>) -> RtermResult<DirListing> {
+    let target = path
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(dirs::home_dir)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let (resolved, entries) = list_local_dir(&target)?;
+    Ok(DirListing {
+        path: resolved,
+        entries,
+    })
+}
+
+#[tauri::command]
+pub async fn sftp_list_remote(
+    state: State<'_, AppState>,
+    session_id: String,
+    path: String,
+) -> RtermResult<DirListing> {
+    let client = state.sessions.get_or_open_sftp(&session_id).await?;
+    let (resolved, entries) = client.list_dir(&path).await?;
+    Ok(DirListing {
+        path: resolved,
+        entries,
+    })
+}
+
+#[tauri::command]
+pub async fn sftp_mkdir(state: State<'_, AppState>, session_id: String, path: String) -> RtermResult<()> {
+    let client = state.sessions.get_or_open_sftp(&session_id).await?;
+    client.create_dir(&path).await
+}
+
+#[tauri::command]
+pub async fn sftp_chmod(
+    state: State<'_, AppState>,
+    session_id: String,
+    path: String,
+    mode: u32,
+) -> RtermResult<()> {
+    let client = state.sessions.get_or_open_sftp(&session_id).await?;
+    client.chmod(&path, mode).await
+}
+
+#[tauri::command]
+pub async fn sftp_rename(
+    state: State<'_, AppState>,
+    session_id: String,
+    from: String,
+    to: String,
+) -> RtermResult<()> {
+    let client = state.sessions.get_or_open_sftp(&session_id).await?;
+    client.rename(&from, &to).await
+}
+
+#[tauri::command]
+pub async fn sftp_remove(
+    state: State<'_, AppState>,
+    session_id: String,
+    path: String,
+    is_dir: bool,
+) -> RtermResult<()> {
+    let client = state.sessions.get_or_open_sftp(&session_id).await?;
+    if is_dir {
+        client.remove_dir(&path).await
+    } else {
+        client.remove_file(&path).await
+    }
+}
+
+#[tauri::command]
+pub async fn sftp_upload(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    session_id: String,
+    local_path: String,
+    remote_path: String,
+) -> RtermResult<TransferProgress> {
+    let client = state.sessions.get_or_open_sftp(&session_id).await?;
+    state
+        .transfers
+        .enqueue_upload(
+            session_id,
+            client,
+            PathBuf::from(local_path),
+            remote_path,
+            ConflictPolicy::ResumeOrOverwrite,
+            move |progress| {
+                let _ = app.emit("rterm://event", SessionEvent::TransferUpdated { progress });
+            },
+        )
+        .await
+}
+
+#[tauri::command]
+pub async fn sftp_download(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    session_id: String,
+    remote_path: String,
+    local_path: String,
+) -> RtermResult<TransferProgress> {
+    let client = state.sessions.get_or_open_sftp(&session_id).await?;
+    state
+        .transfers
+        .enqueue_download(
+            session_id,
+            client,
+            remote_path,
+            PathBuf::from(local_path),
+            ConflictPolicy::ResumeOrOverwrite,
+            move |progress| {
+                let _ = app.emit("rterm://event", SessionEvent::TransferUpdated { progress });
+            },
+        )
+        .await
+}
+
+#[tauri::command]
+pub async fn sftp_list_transfers(state: State<'_, AppState>) -> RtermResult<Vec<TransferProgress>> {
+    Ok(state.transfers.list_transfers().await)
+}
+
+#[tauri::command]
+pub async fn sftp_cancel_transfer(state: State<'_, AppState>, transfer_id: String) -> RtermResult<()> {
+    state.transfers.cancel(&transfer_id).await;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn sftp_toggle_pause_transfer(state: State<'_, AppState>, transfer_id: String) -> RtermResult<bool> {
+    state.transfers.toggle_pause(&transfer_id).await
+}
+
+#[tauri::command]
+pub async fn sftp_clear_finished(state: State<'_, AppState>) -> RtermResult<()> {
+    state.transfers.clear_finished().await;
+    Ok(())
+}
+
+/* ===== 性能监控 ===== */
+
+#[tauri::command]
+pub async fn monitor_get_history(
+    state: State<'_, AppState>,
+    session_id: String,
+) -> RtermResult<Vec<HostMetricsSnapshot>> {
+    state.sessions.monitor_history(&session_id).await
+}
+
+#[tauri::command]
+pub async fn monitor_set_interval(
+    state: State<'_, AppState>,
+    session_id: String,
+    secs: u64,
+) -> RtermResult<()> {
+    state.sessions.monitor_set_interval(&session_id, secs).await
+}
+
+#[tauri::command]
+pub async fn monitor_set_paused(
+    state: State<'_, AppState>,
+    session_id: String,
+    paused: bool,
+) -> RtermResult<()> {
+    state.sessions.monitor_set_paused(&session_id, paused).await
+}
+
+/* ===== X11 与端口转发 ===== */
+
+#[tauri::command]
+pub fn x11_probe_local() -> Vec<X11ProbeResult> {
+    probe_local_x_servers()
+}
+
+#[tauri::command]
+pub async fn x11_list_channels(state: State<'_, AppState>) -> RtermResult<Vec<X11ChannelStats>> {
+    Ok(state.sessions.list_x11_channels().await)
+}
+
+#[tauri::command]
+pub async fn x11_close_channel(
+    state: State<'_, AppState>,
+    session_id: String,
+    channel_id: u32,
+) -> RtermResult<()> {
+    state.sessions.close_x11_channel(&session_id, channel_id).await
+}
+
+#[tauri::command]
+pub async fn tunnels_list(state: State<'_, AppState>) -> RtermResult<Vec<TunnelRule>> {
+    let mut rules = state.config.list_tunnels()?;
+    let active = state.sessions.active_tunnel_snapshots().await;
+    for r in &mut rules {
+        if let Some(a) = active.iter().find(|x| x.id == r.id) {
+            r.active = a.active;
+            r.bytes_forwarded = a.bytes_forwarded;
+        } else {
+            r.active = false;
+        }
+    }
+    Ok(rules)
+}
+
+#[tauri::command]
+pub fn tunnels_add(state: State<'_, AppState>, rule: TunnelRule) -> RtermResult<TunnelRule> {
+    state.config.upsert_tunnel(rule)
+}
+
+#[tauri::command]
+pub async fn tunnels_toggle(
+    state: State<'_, AppState>,
+    rule_id: String,
+    enable: bool,
+) -> RtermResult<TunnelRule> {
+    let mut rule = state
+        .config
+        .list_tunnels()?
+        .into_iter()
+        .find(|r| r.id == rule_id)
+        .ok_or_else(|| RtermError::NotFound(format!("未找到隧道规则：{rule_id}")))?;
+    if enable {
+        let active = state.sessions.start_tunnel_rule(rule.clone()).await?;
+        rule.active = active.active;
+        rule.bytes_forwarded = active.bytes_forwarded;
+    } else {
+        state.sessions.stop_tunnel_rule(&rule_id).await;
+        rule.active = false;
+    }
+    Ok(rule)
+}
+
+#[tauri::command]
+pub async fn tunnels_remove(state: State<'_, AppState>, rule_id: String) -> RtermResult<()> {
+    state.sessions.stop_tunnel_rule(&rule_id).await;
+    state.config.delete_tunnel(&rule_id)
+}
+
+/* ===== 密钥库 Vault 与宿主环境 ===== */
+
+#[tauri::command]
+pub fn vault_list_keys(state: State<'_, AppState>) -> RtermResult<Vec<VaultKeyMeta>> {
+    state.config.list_vault_keys()
+}
+
+#[tauri::command]
+pub fn vault_generate_ed25519(
+    state: State<'_, AppState>,
+    name: String,
+    passphrase: Option<String>,
+) -> RtermResult<(VaultKeyMeta, String)> {
+    let (meta, pubkey) =
+        generate_ed25519_keypair(state.config.vault_dir(), &name, passphrase.as_deref())?;
+    state.config.add_vault_key(meta.clone())?;
+    Ok((meta, pubkey))
+}
+
+#[tauri::command]
+pub async fn vault_list_agent_keys() -> RtermResult<Vec<AgentKeySummary>> {
+    list_agent_identities(None).await
+}
+
+#[tauri::command]
+pub fn vault_list_known_hosts() -> RtermResult<Vec<KnownHostRecord>> {
+    let path = default_known_hosts_path()?;
+    list_known_hosts(&path)
+}
+
+#[tauri::command]
+pub fn vault_remove_known_host(line: usize) -> RtermResult<()> {
+    let path = default_known_hosts_path()?;
+    remove_known_host_line(line, &path)
+}
+
+#[tauri::command]
+pub async fn get_runtime_env() -> RuntimeEnvInfo {
+    let agent = list_agent_identities(None).await;
+    let (agent_available, agent_summary) = match agent {
+        Ok(keys) => (true, format!("{} keys · 已就绪", keys.len())),
+        Err(_) => (false, "未检测到 Agent".to_owned()),
+    };
+    RuntimeEnvInfo {
+        os: std::env::consts::OS.to_owned(),
+        arch: std::env::consts::ARCH.to_owned(),
+        agent_available,
+        agent_summary,
+        x11_probes: probe_local_x_servers(),
+    }
+}

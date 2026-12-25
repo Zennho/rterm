@@ -1,0 +1,14 @@
+[package]
+name = "rterm-x11"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "rterm X11 图形转发子系统：欺骗 Cookie 生成、.Xauthority 解析、Setup 报文校验替换与跨平台本地 X Server 探测"
+
+[dependencies]
+rterm-core.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+getrandom.workspace = true
+hex.workspace = true
+zeroize.workspace = true

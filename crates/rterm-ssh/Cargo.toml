@@ -1,0 +1,25 @@
+[package]
+name = "rterm-ssh"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "rterm 异步 SSH 会话内核：单连接多通道复用、递归 ProxyJump、X11 反向通道代理、L/R/D 端口转发与 PTY 微批流"
+
+[dependencies]
+rterm-core.workspace = true
+rterm-auth.workspace = true
+rterm-x11.workspace = true
+rterm-sftp.workspace = true
+rterm-monitor.workspace = true
+russh.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+async-trait.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+russh-sftp.workspace = true
+tempfile.workspace = true
+hex.workspace = true

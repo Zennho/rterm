@@ -1,0 +1,9 @@
+[package]
+name = "rterm-monitor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "rterm 零侵入式性能监控探针脚本、增量差分解析器与 300 点内存环形缓冲区"
+
+[dependencies]
+rterm-core.workspace = true
