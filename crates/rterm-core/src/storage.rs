@@ -5,7 +5,7 @@ use std::sync::RwLock;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{RtermError, RtermResult};
-use crate::model::{AppSettings, HostConfig, TunnelRule, VaultKeyMeta};
+use crate::model::{AppSettings, HostConfig, SerialProfile, TunnelRule, VaultKeyMeta};
 
 /// 持久化在本地配置目录下的完整非敏感状态。
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -13,6 +13,8 @@ use crate::model::{AppSettings, HostConfig, TunnelRule, VaultKeyMeta};
 pub struct PersistedState {
     #[serde(default)]
     pub hosts: Vec<HostConfig>,
+    #[serde(default)]
+    pub serial_profiles: Vec<SerialProfile>,
     #[serde(default)]
     pub tunnels: Vec<TunnelRule>,
     #[serde(default)]
@@ -132,6 +134,54 @@ impl ConfigStore {
             .map_err(|_| RtermError::Config("配置读写锁已损坏".to_owned()))?;
         guard.hosts.retain(|h| h.id != id);
         guard.tunnels.retain(|t| t.host_id != id);
+        self.persist_locked(&guard)?;
+        Ok(())
+    }
+
+    /// 读取全部串口连接配置。
+    pub fn list_serial_profiles(&self) -> RtermResult<Vec<SerialProfile>> {
+        Ok(self
+            .state
+            .read()
+            .map_err(|_| RtermError::Config("配置读写锁已损坏".to_owned()))?
+            .serial_profiles
+            .clone())
+    }
+
+    /// 按 ID 查询单个串口连接配置。
+    pub fn get_serial_profile(&self, id: &str) -> RtermResult<Option<SerialProfile>> {
+        Ok(self
+            .state
+            .read()
+            .map_err(|_| RtermError::Config("配置读写锁已损坏".to_owned()))?
+            .serial_profiles
+            .iter()
+            .find(|p| p.id == id)
+            .cloned())
+    }
+
+    /// 新增或更新串口连接配置并立即原子落盘。
+    pub fn upsert_serial_profile(&self, profile: SerialProfile) -> RtermResult<SerialProfile> {
+        let mut guard = self
+            .state
+            .write()
+            .map_err(|_| RtermError::Config("配置读写锁已损坏".to_owned()))?;
+        if let Some(pos) = guard.serial_profiles.iter().position(|p| p.id == profile.id) {
+            guard.serial_profiles[pos] = profile.clone();
+        } else {
+            guard.serial_profiles.insert(0, profile.clone());
+        }
+        self.persist_locked(&guard)?;
+        Ok(profile)
+    }
+
+    /// 删除串口连接配置并立即原子落盘。
+    pub fn delete_serial_profile(&self, id: &str) -> RtermResult<()> {
+        let mut guard = self
+            .state
+            .write()
+            .map_err(|_| RtermError::Config("配置读写锁已损坏".to_owned()))?;
+        guard.serial_profiles.retain(|p| p.id != id);
         self.persist_locked(&guard)?;
         Ok(())
     }

@@ -62,6 +62,16 @@ fn main() {
             commands::vault_list_agent_keys,
             commands::vault_list_known_hosts,
             commands::vault_remove_known_host,
+            commands::serial_list_ports,
+            commands::serial_list_profiles,
+            commands::serial_save_profile,
+            commands::serial_delete_profile,
+            commands::serial_connect,
+            commands::serial_disconnect,
+            commands::serial_write,
+            commands::serial_set_signals,
+            commands::serial_send_break,
+            commands::serial_set_baud_rate,
             commands::get_runtime_env,
         ])
         .run(tauri::generate_context!())

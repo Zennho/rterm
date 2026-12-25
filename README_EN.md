@@ -82,7 +82,7 @@ Multi-factor auth fallback · Secure X11 forwarding proxy · Resumable SFTP (BLA
 
 Grab the latest artifact from [GitHub Releases](https://github.com/Zennho/rterm/releases/latest):
 
-- **macOS (Apple Silicon `aarch64`)**: `rterm_0.1.3_aarch64.dmg` (drag `rterm.app` into `/Applications`).
+- **macOS (Apple Silicon `aarch64`)**: `rterm_0.1.4_aarch64.dmg` (drag `rterm.app` into `/Applications`).
 - **Auto-update**: Starting from `v0.1.1`, rterm automatically checks GitHub Releases (`latest.json` with Minisign signature verification) and downloads updates silently in the background.
 - Verify checksums with `shasum -a 256 -c SHA256SUMS.txt`.
 - If macOS Gatekeeper flags the unsigned preview build, clear the quarantine attribute: `xattr -cr /Applications/rterm.app`.
@@ -95,8 +95,8 @@ Requires **Rust 1.92+** (`edition = "2024"`), **Node.js 20+**, and Tauri 2 syste
 git clone https://github.com/Zennho/rterm.git
 cd rterm
 
-# Run all 6 Rust core crate unit & end-to-end protocol tests
-cargo test -p rterm-core -p rterm-x11 -p rterm-monitor -p rterm-auth -p rterm-sftp -p rterm-ssh
+# Run all 7 Rust core crate unit & end-to-end protocol tests
+cargo test -p rterm-core -p rterm-x11 -p rterm-monitor -p rterm-auth -p rterm-sftp -p rterm-ssh -p rterm-serial
 
 # Run desktop app in development mode
 cd apps/rterm-desktop

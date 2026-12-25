@@ -527,6 +527,115 @@ pub enum SessionEvent {
     },
 }
 
+/// 串口数据位。
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum SerialDataBits {
+    Five,
+    Six,
+    Seven,
+    #[default]
+    Eight,
+}
+
+/// 串口校验位。
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum SerialParity {
+    #[default]
+    None,
+    Odd,
+    Even,
+}
+
+/// 串口停止位。
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum SerialStopBits {
+    #[default]
+    One,
+    Two,
+}
+
+/// 串口流控模式。
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum SerialFlowControl {
+    #[default]
+    None,
+    Software,
+    Hardware,
+}
+
+/// 串口发送行尾换行符。
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum SerialLineEnding {
+    #[default]
+    Cr,
+    Lf,
+    CrLf,
+}
+
+/// 本机探测到的可用串口设备信息。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SerialPortInfo {
+    pub port_name: String,
+    pub port_type: String,
+    pub manufacturer: Option<String>,
+    pub product: Option<String>,
+    pub serial_number: Option<String>,
+    pub vid: Option<u16>,
+    pub pid: Option<u16>,
+    pub display_label: String,
+}
+
+/// 持久化保存的串口连接配置。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SerialProfile {
+    pub id: String,
+    pub name: String,
+    pub group: String,
+    pub port_name: String,
+    pub baud_rate: u32,
+    pub data_bits: SerialDataBits,
+    pub parity: SerialParity,
+    pub stop_bits: SerialStopBits,
+    pub flow_control: SerialFlowControl,
+    #[serde(default = "default_true")]
+    pub dtr: bool,
+    #[serde(default)]
+    pub rts: bool,
+    #[serde(default)]
+    pub local_echo: bool,
+    #[serde(default)]
+    pub line_ending: SerialLineEnding,
+    #[serde(default)]
+    pub hex_display: bool,
+}
+
+/// 活跃串口会话元信息。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SerialSessionInfo {
+    pub session_id: String,
+    pub profile_id: Option<String>,
+    pub name: String,
+    pub port_name: String,
+    pub baud_rate: u32,
+    pub data_bits: SerialDataBits,
+    pub parity: SerialParity,
+    pub stop_bits: SerialStopBits,
+    pub flow_control: SerialFlowControl,
+    pub dtr: bool,
+    pub rts: bool,
+    pub local_echo: bool,
+    pub line_ending: SerialLineEnding,
+    pub hex_display: bool,
+}
+
 /// 运行时宿主环境信息。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -536,4 +645,6 @@ pub struct RuntimeEnvInfo {
     pub agent_available: bool,
     pub agent_summary: String,
     pub x11_probes: Vec<X11ProbeResult>,
+    #[serde(default)]
+    pub serial_port_count: usize,
 }

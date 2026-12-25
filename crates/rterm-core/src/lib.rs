@@ -255,4 +255,62 @@ mod tests {
         assert_eq!(key_mode, 0o600);
         assert_eq!(data_mode, 0o600);
     }
+
+    #[test]
+    fn serial_profile_persistence_and_serde_camel_case() {
+        let dir = tempfile::tempdir().unwrap();
+        // 兼容不含 serialProfiles 字段的历史 state.json
+        let legacy_state = r#"{"hosts":[],"tunnels":[],"vaultKeys":[]}"#;
+        std::fs::write(dir.path().join("state.json"), legacy_state).unwrap();
+
+        let store = ConfigStore::open_in_dir(dir.path()).unwrap();
+        assert!(store.list_serial_profiles().unwrap().is_empty());
+
+        let profile = SerialProfile {
+            id: "ser-1".to_owned(),
+            name: "调试板 UART".to_owned(),
+            group: "串口设备".to_owned(),
+            port_name: "/dev/cu.usbserial-0001".to_owned(),
+            baud_rate: 115200,
+            data_bits: SerialDataBits::Eight,
+            parity: SerialParity::None,
+            stop_bits: SerialStopBits::One,
+            flow_control: SerialFlowControl::Hardware,
+            dtr: true,
+            rts: false,
+            local_echo: true,
+            line_ending: SerialLineEnding::CrLf,
+            hex_display: false,
+        };
+
+        let json = serde_json::to_string(&profile).unwrap();
+        assert!(json.contains("\"portName\""));
+        assert!(json.contains("\"baudRate\""));
+        assert!(json.contains("\"dataBits\""));
+        assert!(json.contains("\"stopBits\""));
+        assert!(json.contains("\"flowControl\""));
+        assert!(json.contains("\"localEcho\""));
+        assert!(json.contains("\"lineEnding\""));
+        assert!(json.contains("\"crLf\""));
+        assert!(json.contains("\"hexDisplay\""));
+        let decoded: SerialProfile = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, profile);
+
+        store.upsert_serial_profile(profile.clone()).unwrap();
+        let reopened = ConfigStore::open_in_dir(dir.path()).unwrap();
+        let fetched = reopened.get_serial_profile("ser-1").unwrap().unwrap();
+        assert_eq!(fetched, profile);
+
+        let mut updated = profile.clone();
+        updated.baud_rate = 921600;
+        reopened.upsert_serial_profile(updated.clone()).unwrap();
+        assert_eq!(
+            reopened.list_serial_profiles().unwrap()[0].baud_rate,
+            921600
+        );
+
+        reopened.delete_serial_profile("ser-1").unwrap();
+        let reopened2 = ConfigStore::open_in_dir(dir.path()).unwrap();
+        assert!(reopened2.list_serial_profiles().unwrap().is_empty());
+    }
 }

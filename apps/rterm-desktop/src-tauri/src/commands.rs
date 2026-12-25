@@ -10,9 +10,11 @@ use rterm_auth::{
 use rterm_core::{
     AppSettings, AuthChallenge, ChallengeAnswer, ConflictPolicy, HostConfig, HostKeyVerdict,
     HostMetricsSnapshot, KnownHostRecord, RtermError, RtermResult, RuntimeEnvInfo, SecretString,
-    SessionEvent, SessionInfo, SftpEntry, TransferProgress, TunnelRule, VaultKeyMeta,
-    X11ChannelStats, X11ProbeResult, host_password_credential_key,
+    SerialPortInfo, SerialProfile, SerialSessionInfo, SessionEvent, SessionInfo, SftpEntry,
+    TransferProgress, TunnelRule, VaultKeyMeta, X11ChannelStats, X11ProbeResult,
+    host_password_credential_key,
 };
+use rterm_serial::list_serial_ports;
 use rterm_sftp::list_local_dir;
 use rterm_x11::probe_local_x_servers;
 use serde::Serialize;
@@ -585,6 +587,107 @@ pub fn vault_remove_known_host(line: usize) -> RtermResult<()> {
     remove_known_host_line(line, &path)
 }
 
+/* ===== 串口终端设备发现、配置与实时会话 ===== */
+
+#[tauri::command]
+pub fn serial_list_ports() -> RtermResult<Vec<SerialPortInfo>> {
+    list_serial_ports()
+}
+
+#[tauri::command]
+pub fn serial_list_profiles(state: State<'_, AppState>) -> RtermResult<Vec<SerialProfile>> {
+    state.config.list_serial_profiles()
+}
+
+#[tauri::command]
+pub fn serial_save_profile(
+    state: State<'_, AppState>,
+    profile: SerialProfile,
+) -> RtermResult<SerialProfile> {
+    state.config.upsert_serial_profile(profile)
+}
+
+#[tauri::command]
+pub fn serial_delete_profile(state: State<'_, AppState>, profile_id: String) -> RtermResult<()> {
+    state.config.delete_serial_profile(&profile_id)
+}
+
+#[tauri::command]
+pub async fn serial_connect(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    config: SerialProfile,
+    pty_channel: Channel<InvokeResponseBody>,
+) -> RtermResult<SerialSessionInfo> {
+    let profile_id = state
+        .config
+        .get_serial_profile(&config.id)?
+        .map(|p| p.id);
+    let event_app = app.clone();
+    state
+        .serial_sessions
+        .open_port(
+            config,
+            profile_id,
+            move |evt| {
+                let _ = event_app.emit("rterm://event", evt);
+            },
+            move |_sid, chunk| {
+                let frame = encode_pty_frame("main", &chunk);
+                let _ = pty_channel.send(InvokeResponseBody::Raw(frame));
+            },
+        )
+        .await
+}
+
+#[tauri::command]
+pub async fn serial_disconnect(state: State<'_, AppState>, session_id: String) -> RtermResult<()> {
+    state.serial_sessions.disconnect(&session_id).await
+}
+
+#[tauri::command]
+pub async fn serial_write(
+    state: State<'_, AppState>,
+    session_id: String,
+    data: Vec<u8>,
+) -> RtermResult<()> {
+    state.serial_sessions.write(&session_id, data).await
+}
+
+#[tauri::command]
+pub async fn serial_set_signals(
+    state: State<'_, AppState>,
+    session_id: String,
+    dtr: Option<bool>,
+    rts: Option<bool>,
+) -> RtermResult<(bool, bool)> {
+    state.serial_sessions.set_signals(&session_id, dtr, rts).await
+}
+
+#[tauri::command]
+pub async fn serial_send_break(
+    state: State<'_, AppState>,
+    session_id: String,
+    duration_ms: Option<u64>,
+) -> RtermResult<()> {
+    state
+        .serial_sessions
+        .send_break(&session_id, duration_ms.unwrap_or(250))
+        .await
+}
+
+#[tauri::command]
+pub async fn serial_set_baud_rate(
+    state: State<'_, AppState>,
+    session_id: String,
+    baud_rate: u32,
+) -> RtermResult<()> {
+    state
+        .serial_sessions
+        .set_baud_rate(&session_id, baud_rate)
+        .await
+}
+
 #[tauri::command]
 pub async fn get_runtime_env() -> RuntimeEnvInfo {
     let agent = list_agent_identities(None).await;
@@ -592,11 +695,13 @@ pub async fn get_runtime_env() -> RuntimeEnvInfo {
         Ok(keys) => (true, format!("{} keys · 已就绪", keys.len())),
         Err(_) => (false, "未检测到 Agent".to_owned()),
     };
+    let serial_port_count = list_serial_ports().map(|v| v.len()).unwrap_or(0);
     RuntimeEnvInfo {
         os: std::env::consts::OS.to_owned(),
         arch: std::env::consts::ARCH.to_owned(),
         agent_available,
         agent_summary,
         x11_probes: probe_local_x_servers(),
+        serial_port_count,
     }
 }

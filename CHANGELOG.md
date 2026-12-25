@@ -2,6 +2,14 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 规范与语义化版本控制（SemVer）。
 
+## [0.1.4] - 2026-12-26
+
+### 新增与优化 (Added & Changed)
+- **独立跨平台串口核心 `rterm-serial`**：基于 `serialport 4` 实现本机串口枚举（macOS 自动去重 `/dev/tty.*` 优先 `/dev/cu.*` 并按 USB 优先排序）、8ms/16KB 微批读取、断线检测、动态波特率热切换、DTR/RTS 控制、`Break` 脉冲与句柄干净释放；兼容 macOS 伪终端（`ENOTTY` 时自动回退 `baud_rate=0`），并移除阻塞 `flush/tcdrain` 以防硬件流控或伪终端场景下死锁。
+- **核心模型与 Tauri IPC 集成**：扩展 `rterm-core` 串口强类型模型、`ConfigStore` 原子持久化（向后兼容旧 `state.json`），新增并注册 10 个串口 IPC 命令（复用零 JSON 开销二进制帧通道）与环境诊断串口计数。
+- **串口配置弹窗与 SSH/串口双协议工作台**：新增 `SerialModal`（设备扫描与手动输入、常用/自定义波特率、数据位/校验位/停止位/流控/行尾、DTR/RTS/本地回显/HEX 显示）；工作台支持侧栏与 `⌘K` 统一资产管理、终端头部内联波特率热切换与信号控制、毫秒时间戳 16 字节对照 HEX 接收、可折叠底部快捷发送栏（文本附加行尾与严格 HEX 发送），并在串口会话下自动隐藏 SFTP 与监控面板。
+- **测试与发布流水线增强**：新增 `rterm-core` 串口持久化单测与 `rterm-serial` 单元测试（含真实 Unix PTY 双向收发回归测试）；CI/Release 补齐 `libudev-dev` 依赖，并合并 macOS 单机双架构构建以减少 runner 队列争抢及并发更新 `latest.json` 竞态。
+
 ## [0.1.3] - 2026-12-25
 
 ### 新增与优化 (Added & Changed)

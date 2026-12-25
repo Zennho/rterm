@@ -34,6 +34,9 @@ pub enum RtermError {
     #[error("端口转发错误：{0}")]
     Tunnel(String),
 
+    #[error("串口错误：{0}")]
+    Serial(String),
+
     #[error("操作已取消")]
     Cancelled,
 

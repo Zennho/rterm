@@ -182,7 +182,7 @@ rterm/
 
 前往 [GitHub Releases](https://github.com/Zennho/rterm/releases/latest) 下载对应平台安装包：
 
-- **macOS (Apple Silicon `aarch64`)**：下载 `rterm_0.1.3_aarch64.dmg` 打开并拖入 `Applications`。
+- **macOS (Apple Silicon `aarch64`)**：下载 `rterm_0.1.4_aarch64.dmg` 打开并拖入 `Applications`。
 - **应用内自动更新**：从 `v0.1.1` 起内置基于 GitHub Releases（`latest.json` + Minisign 签名校验）的自动检查与后台静默下载，下载就绪后点击顶栏胶囊即可重启升级。
 - **SHA256 校验**：
   ```bash
@@ -205,7 +205,7 @@ rterm/
   ```bash
   sudo apt-get update && sudo apt-get install -y \
     libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev \
-    libssl-dev libayatana-appindicator3-dev librsvg2-dev libsecret-1-dev
+    libssl-dev libayatana-appindicator3-dev librsvg2-dev libsecret-1-dev libdbus-1-dev libudev-dev
   ```
 - **Windows**：安装 Visual Studio C++ 构建工具（MSVC）与 WebView2 Runtime；使用 X11 转发可搭配 VcXsrv / X410 / WSLg。
 
@@ -216,8 +216,8 @@ rterm/
 git clone https://github.com/Zennho/rterm.git
 cd rterm
 
-# 2. 运行全部 6 个核心 Rust crate 的单元测试与端到端真协议集成测试
-cargo test -p rterm-core -p rterm-x11 -p rterm-monitor -p rterm-auth -p rterm-sftp -p rterm-ssh
+# 2. 运行全部 7 个核心 Rust crate 的单元测试与端到端真协议集成测试
+cargo test -p rterm-core -p rterm-x11 -p rterm-monitor -p rterm-auth -p rterm-sftp -p rterm-ssh -p rterm-serial
 
 # 3. 安装前端依赖并启动热更新开发模式
 cd apps/rterm-desktop

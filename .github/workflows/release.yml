@@ -24,12 +24,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - label: macOS Apple Silicon (aarch64)
+          - label: macOS (Apple Silicon & Intel)
             os: macos-latest
             args: --target aarch64-apple-darwin
-          - label: macOS Intel (x86_64)
-            os: macos-latest
-            args: --target x86_64-apple-darwin
           - label: Linux (x86_64)
             os: ubuntu-22.04
             args: ""
@@ -49,7 +46,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y \
             libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf \
-            libsecret-1-dev libdbus-1-dev libxdo-dev libssl-dev cmake pkg-config
+            libsecret-1-dev libdbus-1-dev libudev-dev libxdo-dev libssl-dev cmake pkg-config
 
       - name: 安装 Rust 工具链
         uses: dtolnay/rust-toolchain@stable
@@ -83,3 +80,18 @@ jobs:
           releaseDraft: false
           prerelease: false
           args: ${{ matrix.args }}
+
+      - name: 构建 macOS Intel (x86_64) 签名更新包并上传至 Release
+        if: runner.os == 'macOS'
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          projectPath: apps/rterm-desktop
+          tagName: ${{ env.TAG_NAME }}
+          releaseName: "rterm ${{ env.TAG_NAME }}"
+          releaseDraft: false
+          prerelease: false
+          args: --target x86_64-apple-darwin

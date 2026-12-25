@@ -1,0 +1,16 @@
+[package]
+name = "rterm-serial"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "rterm 跨平台串口终端核心（设备枚举、会话管理、微批读取与控制信号）"
+
+[dependencies]
+rterm-core.workspace = true
+serialport.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+tracing.workspace = true
+
+[target.'cfg(unix)'.dev-dependencies]
+libc = "0.2"

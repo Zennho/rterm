@@ -208,12 +208,64 @@ export interface AppSettings {
   autoUpdate: boolean;
 }
 
+export type SerialDataBits = 'five' | 'six' | 'seven' | 'eight';
+export type SerialParity = 'none' | 'odd' | 'even';
+export type SerialStopBits = 'one' | 'two';
+export type SerialFlowControl = 'none' | 'software' | 'hardware';
+export type SerialLineEnding = 'cr' | 'lf' | 'crLf';
+
+export interface SerialPortInfo {
+  portName: string;
+  portType: string;
+  manufacturer: string | null;
+  product: string | null;
+  serialNumber: string | null;
+  vid: number | null;
+  pid: number | null;
+  displayLabel: string;
+}
+
+export interface SerialProfile {
+  id: string;
+  name: string;
+  group: string;
+  portName: string;
+  baudRate: number;
+  dataBits: SerialDataBits;
+  parity: SerialParity;
+  stopBits: SerialStopBits;
+  flowControl: SerialFlowControl;
+  dtr: boolean;
+  rts: boolean;
+  localEcho: boolean;
+  lineEnding: SerialLineEnding;
+  hexDisplay: boolean;
+}
+
+export interface SerialSessionInfo {
+  sessionId: string;
+  profileId: string | null;
+  name: string;
+  portName: string;
+  baudRate: number;
+  dataBits: SerialDataBits;
+  parity: SerialParity;
+  stopBits: SerialStopBits;
+  flowControl: SerialFlowControl;
+  dtr: boolean;
+  rts: boolean;
+  localEcho: boolean;
+  lineEnding: SerialLineEnding;
+  hexDisplay: boolean;
+}
+
 export interface RuntimeEnvInfo {
   os: string;
   arch: string;
   agentAvailable: boolean;
   agentSummary: string;
   x11Probes: X11ProbeResult[];
+  serialPortCount: number;
 }
 
 export type HostKeyVerdict =

@@ -9,6 +9,9 @@ import type {
   HostMetricsSnapshot,
   KnownHostRecord,
   RuntimeEnvInfo,
+  SerialPortInfo,
+  SerialProfile,
+  SerialSessionInfo,
   SessionEvent,
   SessionInfo,
   TransferProgress,
@@ -253,6 +256,66 @@ export async function vaultRemoveKnownHost(line: number): Promise<void> {
   return invoke('vault_remove_known_host', { line });
 }
 
+/* ===== 串口终端 API ===== */
+
+export async function serialListPorts(): Promise<SerialPortInfo[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<SerialPortInfo[]>('serial_list_ports');
+}
+
+export async function serialListProfiles(): Promise<SerialProfile[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<SerialProfile[]>('serial_list_profiles');
+}
+
+export async function serialSaveProfile(profile: SerialProfile): Promise<SerialProfile> {
+  return invoke<SerialProfile>('serial_save_profile', { profile });
+}
+
+export async function serialDeleteProfile(profileId: string): Promise<void> {
+  return invoke('serial_delete_profile', { profileId });
+}
+
+export async function serialConnect(
+  config: SerialProfile,
+  onFrame: (paneId: string, data: Uint8Array) => void
+): Promise<SerialSessionInfo> {
+  const ch = new Channel<ArrayBuffer>();
+  ch.onmessage = (raw) => {
+    const decoded = decodePtyFrame(raw);
+    onFrame(decoded.paneId, decoded.data);
+  };
+  return invoke<SerialSessionInfo>('serial_connect', { config, ptyChannel: ch });
+}
+
+export async function serialDisconnect(sessionId: string): Promise<void> {
+  return invoke('serial_disconnect', { sessionId });
+}
+
+export async function serialWrite(sessionId: string, data: Uint8Array): Promise<void> {
+  return invoke('serial_write', { sessionId, data: Array.from(data) });
+}
+
+export async function serialSetSignals(
+  sessionId: string,
+  dtr?: boolean,
+  rts?: boolean
+): Promise<[boolean, boolean]> {
+  return invoke<[boolean, boolean]>('serial_set_signals', {
+    sessionId,
+    dtr: dtr ?? null,
+    rts: rts ?? null
+  });
+}
+
+export async function serialSendBreak(sessionId: string, durationMs = 250): Promise<void> {
+  return invoke('serial_send_break', { sessionId, durationMs });
+}
+
+export async function serialSetBaudRate(sessionId: string, baudRate: number): Promise<void> {
+  return invoke('serial_set_baud_rate', { sessionId, baudRate });
+}
+
 export async function getRuntimeEnv(): Promise<RuntimeEnvInfo> {
   if (!isTauriRuntime()) {
     return {
@@ -260,6 +323,7 @@ export async function getRuntimeEnv(): Promise<RuntimeEnvInfo> {
       arch: 'web',
       agentAvailable: false,
       agentSummary: '浏览器预览模式',
+      serialPortCount: 0,
       x11Probes: [
         {
           platform: 'macos',

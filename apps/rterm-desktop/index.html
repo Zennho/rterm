@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>rterm · 全平台 Rust SSH 客户端</title>
+  <title>rterm · 全平台 Rust SSH &amp; 串口终端客户端</title>
 </head>
 <body>
   <div class="app-shell">
@@ -19,6 +19,9 @@
       <div class="topbar-actions">
         <button class="tb-btn icon-only" id="btn-new-host" title="新建主机连接">
           <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+        </button>
+        <button class="tb-btn icon-only" id="btn-new-serial" title="新建串口终端连接">
+          <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22v-5"/><path d="M9 8V2"/><path d="M15 8V2"/><path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z"/></svg>
         </button>
         <button class="tb-btn" id="btn-cmdk" title="命令面板 (⌘K)">
           <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
@@ -79,17 +82,21 @@
       <!-- 左侧主机资产栏 -->
       <aside class="host-sidebar" id="host-sidebar">
         <div class="sidebar-header">
-          <span class="sidebar-title">主机资产 (<span id="host-count">0</span>)</span>
-          <button class="btn ghost sm" id="btn-sidebar-add">+ 新建</button>
+          <span class="sidebar-title">连接资产 (<span id="host-count">0</span>)</span>
+          <div style="display:flex;gap:3px">
+            <button class="btn ghost sm" id="btn-sidebar-add">+ 主机</button>
+            <button class="btn ghost sm" id="btn-sidebar-add-serial">+ 串口</button>
+          </div>
         </div>
 
         <div class="sidebar-search-wrap">
           <div class="search-input-box">
             <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
-            <input class="search-input" id="host-search" type="text" placeholder="搜索主机、IP 或分组…" />
+            <input class="search-input" id="host-search" type="text" placeholder="搜索主机、串口、IP 或分组…" />
           </div>
           <div class="filter-chips" id="host-filters">
             <button class="chip active" data-filter="all">全部</button>
+            <button class="chip" data-filter="serial">串口</button>
             <button class="chip" data-filter="x11">X11</button>
             <button class="chip" data-filter="sshAgent">Agent</button>
             <button class="chip" data-filter="hardwareKeyFido2">FIDO2</button>
@@ -113,6 +120,13 @@
               本地 X Server
             </span>
             <span class="env-val warn" id="env-x11-val">探测中…</span>
+          </div>
+          <div class="env-row clickable" id="env-serial-row" title="点击新建串口连接并刷新端口">
+            <span class="env-label">
+              <span class="status-dot offline" id="env-serial-dot"></span>
+              本机串口
+            </span>
+            <span class="env-val" id="env-serial-val">探测中…</span>
           </div>
         </div>
       </aside>
@@ -157,13 +171,15 @@
         <span class="status-sep"></span>
         <span class="status-item mono" id="sb-rtt">-- ms</span>
         <span class="status-sep"></span>
-        <span class="status-item mono">UTF-8 · LF</span>
+        <span class="status-item mono" id="sb-eol">UTF-8 · LF</span>
       </div>
     </footer>
   </div>
 
   <!-- 弹层：新建/编辑主机与全认证配置 -->
   <div class="modal-backdrop" id="modal-host" role="dialog" aria-modal="true"></div>
+  <!-- 弹层：新建/编辑串口终端配置 -->
+  <div class="modal-backdrop" id="modal-serial" role="dialog" aria-modal="true"></div>
   <!-- 弹层：握手进度与认证质询 -->
   <div class="modal-backdrop" id="modal-handshake" role="dialog" aria-modal="true"></div>
   <!-- 弹层：应用更新安装确认 -->

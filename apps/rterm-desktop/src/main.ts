@@ -11,27 +11,60 @@ import {
   listHosts,
   monitorGetHistory,
   openSplitPty,
+  serialConnect,
+  serialDisconnect,
+  serialListPorts,
+  serialListProfiles,
+  serialSendBreak,
+  serialSetBaudRate,
+  serialSetSignals,
+  serialWrite,
   subscribeEvents,
   terminalResize,
   terminalWrite
 } from './api/tauri';
-import type { AppSettings, HostConfig, SessionEvent, SessionInfo } from './api/types';
+import type {
+  AppSettings,
+  HostConfig,
+  SerialLineEnding,
+  SerialProfile,
+  SerialSessionInfo,
+  SessionEvent,
+  SessionInfo
+} from './api/types';
 import { HandshakeModal } from './components/HandshakeModal';
 import { HostModal } from './components/HostModal';
 import { MonitorPanel } from './components/MonitorPanel';
+import { BAUD_PRESETS, SerialModal } from './components/SerialModal';
 import { renderSettingsView } from './components/SettingsView';
 import { SftpPanel } from './components/SftpPanel';
 import { createManagedTerminal, type ManagedTerminal } from './components/TerminalView';
 import { renderTunnelsView } from './components/TunnelsView';
 import { UpdateManager, type UpdateState } from './components/UpdateManager';
 import { renderVaultView } from './components/VaultView';
-import { esc, showToast } from './utils';
+import { esc, fmtBytes, showToast } from './utils';
 
-interface ActiveSessionTab {
+interface SshSessionTab {
+  kind: 'ssh';
   info: SessionInfo;
   mainTerm: ManagedTerminal;
   splitTerm: ManagedTerminal | null;
 }
+
+interface SerialSessionTab {
+  kind: 'serial';
+  info: SerialSessionInfo;
+  mainTerm: ManagedTerminal;
+  connected: boolean;
+  rxBytes: number;
+  txBytes: number;
+  sendBarOpen: boolean;
+  sendHexMode: boolean;
+  sendAppendNewline: boolean;
+  sendDraft: string;
+}
+
+type ActiveSessionTab = SshSessionTab | SerialSessionTab;
 
 const AUTH_SHORT: Record<string, string> = {
   password: '密码',
@@ -42,8 +75,126 @@ const AUTH_SHORT: Record<string, string> = {
   hardwareKeyFido2: 'SK'
 };
 
+const DATA_BITS_NUM: Record<string, string> = {
+  five: '5',
+  six: '6',
+  seven: '7',
+  eight: '8'
+};
+
+const PARITY_CHAR: Record<string, string> = {
+  none: 'N',
+  odd: 'O',
+  even: 'E'
+};
+
+const STOP_BITS_NUM: Record<string, string> = {
+  one: '1',
+  two: '2'
+};
+
+const FLOW_LABEL: Record<string, string> = {
+  none: '无流控',
+  hardware: 'RTS/CTS',
+  software: 'XON/XOFF'
+};
+
+const EOL_LABEL: Record<SerialLineEnding, string> = {
+  cr: 'CR',
+  lf: 'LF',
+  crLf: 'CRLF'
+};
+
+const EOL_BYTES: Record<SerialLineEnding, Uint8Array> = {
+  cr: new Uint8Array([0x0d]),
+  lf: new Uint8Array([0x0a]),
+  crLf: new Uint8Array([0x0d, 0x0a])
+};
+
+const EOL_ORDER: SerialLineEnding[] = ['cr', 'lf', 'crLf'];
+
+const utf8Encoder = new TextEncoder();
+
+function formatSerialFrame(info: Pick<SerialSessionInfo, 'dataBits' | 'parity' | 'stopBits'>): string {
+  return `${DATA_BITS_NUM[info.dataBits] ?? '8'}${PARITY_CHAR[info.parity] ?? 'N'}${STOP_BITS_NUM[info.stopBits] ?? '1'}`;
+}
+
+/** 将串口发送输入中的回车映射为配置的行尾字节序列 */
+function applySerialLineEnding(bytes: Uint8Array, eol: SerialLineEnding): Uint8Array {
+  const target = EOL_BYTES[eol];
+  if (eol === 'cr') return bytes;
+  const out: number[] = [];
+  for (let i = 0; i < bytes.length; i++) {
+    if (bytes[i] === 0x0d) {
+      for (const b of target) out.push(b);
+    } else {
+      out.push(bytes[i]);
+    }
+  }
+  return new Uint8Array(out);
+}
+
+/** 将接收字节格式化为带毫秒时间戳的十六进制与 ASCII 对照行 */
+function formatSerialHexDump(bytes: Uint8Array): string {
+  const now = new Date();
+  const pad = (n: number, w = 2) => String(n).padStart(w, '0');
+  const ts = `${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}.${pad(now.getMilliseconds(), 3)}`;
+  const lines: string[] = [];
+  for (let offset = 0; offset < bytes.length; offset += 16) {
+    const slice = bytes.subarray(offset, Math.min(offset + 16, bytes.length));
+    const hexParts: string[] = [];
+    let ascii = '';
+    for (let i = 0; i < 16; i++) {
+      if (i < slice.length) {
+        const b = slice[i];
+        hexParts.push(b.toString(16).toUpperCase().padStart(2, '0'));
+        ascii += b >= 0x20 && b <= 0x7e ? String.fromCharCode(b) : '.';
+      } else {
+        hexParts.push('  ');
+      }
+    }
+    const hex = `${hexParts.slice(0, 8).join(' ')}  ${hexParts.slice(8).join(' ')}`;
+    lines.push(`\x1b[90m[${ts}]\x1b[0m \x1b[36m${hex}\x1b[0m  \x1b[37m${ascii}\x1b[0m`);
+  }
+  return lines.join('\r\n') + '\r\n';
+}
+
+/** 严格解析十六进制字节串（允许空格、换行与可选 0x 前缀） */
+function parseHexBytes(raw: string): Uint8Array | null {
+  const cleaned = raw.replace(/0x/gi, '').replace(/[\s,]+/g, '');
+  if (!cleaned) return new Uint8Array();
+  if (cleaned.length % 2 !== 0 || !/^[0-9a-fA-F]+$/.test(cleaned)) {
+    return null;
+  }
+  const out = new Uint8Array(cleaned.length / 2);
+  for (let i = 0; i < out.length; i++) {
+    out[i] = parseInt(cleaned.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
+}
+
+function serialInfoToProfile(info: SerialSessionInfo): SerialProfile {
+  return {
+    id: info.profileId ?? `serial-${Date.now()}`,
+    name: info.name,
+    group: '串口设备',
+    portName: info.portName,
+    baudRate: info.baudRate,
+    dataBits: info.dataBits,
+    parity: info.parity,
+    stopBits: info.stopBits,
+    flowControl: info.flowControl,
+    dtr: info.dtr,
+    rts: info.rts,
+    localEcho: info.localEcho,
+    lineEnding: info.lineEnding,
+    hexDisplay: info.hexDisplay
+  };
+}
+
 class RtermApp {
   private hosts: HostConfig[] = [];
+  private serialProfiles: SerialProfile[] = [];
   private settings: AppSettings = {
     theme: 'dark',
     terminalFontSize: 13,
@@ -59,14 +210,16 @@ class RtermApp {
   private hostQuery = '';
   private sessions = new Map<string, ActiveSessionTab>();
   private activeSessionId: string | null = null;
-  private connectingHostId: string | null = null;
+  private connectingTargetId: string | null = null;
   private sftpOpen = true;
   private monitorOpen = true;
   private x11ActiveCount = 0;
+  private statusbarTimer: number | null = null;
 
   private monitor: MonitorPanel;
   private sftp: SftpPanel;
   private hostModal: HostModal;
+  private serialModal: SerialModal;
   private handshakeModal: HandshakeModal;
   private updater: UpdateManager;
   private unlistenSettingsUpdate: (() => void) | null = null;
@@ -81,6 +234,8 @@ class RtermApp {
         document.getElementById('btn-toggle-sftp')?.classList.remove('active');
       },
       (text) => {
+        const active = this.activeSessionId ? this.sessions.get(this.activeSessionId) : null;
+        if (active?.kind === 'serial') return;
         const el = document.getElementById('sb-sftp');
         if (el) el.textContent = text;
       }
@@ -98,6 +253,21 @@ class RtermApp {
         this.hosts = this.hosts.filter((h) => h.id !== deletedId);
         this.renderHosts();
         showToast('主机已删除');
+      }
+    );
+    this.serialModal = new SerialModal(
+      document.getElementById('modal-serial')!,
+      (saved, connectAfter) => {
+        const idx = this.serialProfiles.findIndex((p) => p.id === saved.id);
+        if (idx >= 0) this.serialProfiles[idx] = saved;
+        else this.serialProfiles.unshift(saved);
+        this.renderHosts();
+        if (connectAfter) void this.connectToSerial(saved);
+      },
+      (deletedId) => {
+        this.serialProfiles = this.serialProfiles.filter((p) => p.id !== deletedId);
+        this.renderHosts();
+        showToast('串口配置已删除');
       }
     );
     this.handshakeModal = new HandshakeModal(document.getElementById('modal-handshake')!);
@@ -121,7 +291,7 @@ class RtermApp {
   }
 
   private async bootstrap(): Promise<void> {
-    const [settings, hosts, env] = await Promise.all([
+    const [settings, hosts, serialProfiles, env] = await Promise.all([
       getSettings().catch((e) => {
         showToast(`读取设置失败：${String(e)}`);
         return this.settings;
@@ -130,16 +300,22 @@ class RtermApp {
         showToast(`读取主机列表失败：${String(e)}`);
         return [] as HostConfig[];
       }),
+      serialListProfiles().catch((e) => {
+        showToast(`读取串口配置失败：${String(e)}`);
+        return [] as SerialProfile[];
+      }),
       getRuntimeEnv().catch(() => ({
         os: 'unknown',
         arch: 'unknown',
         agentAvailable: false,
         agentSummary: '探测失败',
-        x11Probes: []
+        x11Probes: [],
+        serialPortCount: 0
       }))
     ]);
     this.settings = settings;
     this.hosts = hosts;
+    this.serialProfiles = serialProfiles;
     this.applySettingsVisuals();
 
     const agentDot = document.getElementById('env-agent-dot');
@@ -154,6 +330,8 @@ class RtermApp {
       x11Val.className = `env-val ${x11Ok ? '' : 'warn'}`;
     }
 
+    this.updateSerialEnvBadge(env.serialPortCount);
+
     await subscribeEvents((evt) => this.handleBackendEvent(evt)).catch((e) => {
       showToast(`订阅事件流失败：${String(e)}`);
     });
@@ -164,6 +342,34 @@ class RtermApp {
 
     await this.updater.init();
     this.updater.startAutoCheckSchedule(() => this.settings.autoUpdate);
+  }
+
+  private updateSerialEnvBadge(count: number): void {
+    const dot = document.getElementById('env-serial-dot');
+    const val = document.getElementById('env-serial-val');
+    if (dot) dot.className = `status-dot ${count > 0 ? 'online' : 'offline'}`;
+    if (val) {
+      val.textContent = count > 0 ? `${count} 个可用` : '未检测到';
+      val.className = `env-val ${count > 0 ? '' : 'warn'}`;
+    }
+  }
+
+  private async refreshSerialEnvCount(): Promise<void> {
+    if (!isTauriRuntime()) return;
+    try {
+      const list = await serialListPorts();
+      this.updateSerialEnvBadge(list.length);
+    } catch {
+      // 刷新失败保留原显示
+    }
+  }
+
+  private scheduleStatusbarRefresh(): void {
+    if (this.statusbarTimer !== null) return;
+    this.statusbarTimer = window.setTimeout(() => {
+      this.statusbarTimer = null;
+      this.updateStatusbar();
+    }, 120);
   }
 
   private updateTopbarUpdatePill(state: UpdateState): void {
@@ -214,7 +420,7 @@ class RtermApp {
           ${state.notes ? `<div class="update-notes">${esc(state.notes)}</div>` : ''}
           ${
             activeCount > 0
-              ? `<div class="update-warn-box">当前有 ${activeCount} 个活跃 SSH 会话，重启升级将会断开这些连接。</div>`
+              ? `<div class="update-warn-box">当前有 ${activeCount} 个活跃会话（SSH/串口），重启升级将会断开这些连接。</div>`
               : ''
           }
         </div>
@@ -246,7 +452,7 @@ class RtermApp {
     this.sessions.forEach((tab) => {
       tab.mainTerm.term.options.fontSize = this.settings.terminalFontSize;
       tab.mainTerm.refit(true);
-      if (tab.splitTerm) {
+      if (tab.kind === 'ssh' && tab.splitTerm) {
         tab.splitTerm.term.options.fontSize = this.settings.terminalFontSize;
         tab.splitTerm.refit(true);
       }
@@ -277,7 +483,17 @@ class RtermApp {
       this.updateX11Badge();
     } else if (evt.event === 'disconnected') {
       const tab = this.sessions.get(evt.sessionId);
-      if (tab) {
+      if (!tab) return;
+      if (tab.kind === 'serial') {
+        tab.connected = false;
+        tab.mainTerm.term.writeln(`\r\n\x1b[33m[串口已断开] ${evt.reason}\x1b[0m`);
+        this.renderHosts();
+        this.renderTabs();
+        if (this.activeSessionId === evt.sessionId) {
+          this.renderTerminals();
+          this.updateStatusbar();
+        }
+      } else {
         tab.mainTerm.term.writeln(`\r\n\x1b[33m[连接已断开] ${evt.reason}\x1b[0m`);
       }
     }
@@ -288,18 +504,38 @@ class RtermApp {
     if (rtt) rtt.textContent = rttMs === null ? '-- ms' : `${rttMs} ms`;
   }
 
+  /** 根据当前激活会话类型切换 SFTP 与性能监控面板可见性 */
+  private syncWorkspaceChromeForTab(tab: ActiveSessionTab | null): void {
+    const isSerial = tab?.kind === 'serial';
+    this.sftp.setVisible(!isSerial && this.sftpOpen);
+    this.monitor.setVisible(!isSerial && this.monitorOpen);
+    document.getElementById('btn-toggle-sftp')?.classList.toggle('active', !isSerial && this.sftpOpen);
+    document.getElementById('btn-toggle-monitor')?.classList.toggle('active', !isSerial && this.monitorOpen);
+    document.getElementById('btn-toggle-split')?.classList.toggle('active', tab?.kind === 'ssh' && !!tab.splitTerm);
+  }
+
   private async syncActiveSessionPanels(sessionId: string | null, mergeExisting = false): Promise<void> {
-    if (!sessionId) {
+    const tab = sessionId ? (this.sessions.get(sessionId) ?? null) : null;
+    this.syncWorkspaceChromeForTab(tab);
+
+    if (!tab || tab.kind === 'serial') {
       this.monitor.setSessionData(null, []);
-      this.setStatusbarRtt(null);
+      if (!tab) this.setStatusbarRtt(null);
       await this.sftp.setSession(null);
+      if (tab?.kind === 'serial') {
+        window.requestAnimationFrame(() => tab.mainTerm.refit());
+      }
       return;
     }
-    const tab = this.sessions.get(sessionId);
-    const hist = await monitorGetHistory(sessionId).catch(() => []);
-    this.monitor.setSessionData(sessionId, hist, mergeExisting);
+
+    const hist = await monitorGetHistory(tab.info.sessionId).catch(() => []);
+    this.monitor.setSessionData(tab.info.sessionId, hist, mergeExisting);
     this.setStatusbarRtt(hist.length > 0 ? hist[hist.length - 1].rttMs : null);
-    await this.sftp.setSession(sessionId, tab?.info.remoteRoot ?? '.');
+    await this.sftp.setSession(tab.info.sessionId, tab.info.remoteRoot ?? '.');
+    window.requestAnimationFrame(() => {
+      tab.mainTerm.refit();
+      tab.splitTerm?.refit();
+    });
   }
 
   private updateX11Badge(): void {
@@ -342,7 +578,7 @@ class RtermApp {
         this.monitor.redrawCharts();
         const tab = this.activeSessionId ? this.sessions.get(this.activeSessionId) : null;
         tab?.mainTerm.refit();
-        tab?.splitTerm?.refit();
+        if (tab?.kind === 'ssh') tab.splitTerm?.refit();
       });
     }
   }
@@ -351,60 +587,105 @@ class RtermApp {
     const listEl = document.getElementById('host-list');
     const countEl = document.getElementById('host-count');
     if (!listEl || !countEl) return;
-    countEl.textContent = String(this.hosts.length);
+
+    const totalAssets = this.hosts.length + this.serialProfiles.length;
+    countEl.textContent = String(totalAssets);
 
     const q = this.hostQuery.trim().toLowerCase();
-    const filtered = this.hosts.filter((h) => {
-      if (this.hostFilter === 'x11' && !h.x11.enabled) return false;
-      if (
-        ['sshAgent', 'hardwareKeyFido2', 'openSshCertificate'].includes(this.hostFilter) &&
-        h.authChain.methods[0]?.type !== this.hostFilter
-      ) {
-        return false;
-      }
-      if (q) {
-        const hay = `${h.name} ${h.host} ${h.group} ${h.username}`.toLowerCase();
-        if (!hay.includes(q)) return false;
-      }
-      return true;
-    });
+    const showSsh = this.hostFilter !== 'serial';
+    const showSerial = this.hostFilter === 'all' || this.hostFilter === 'serial';
 
-    if (filtered.length === 0) {
+    const filteredHosts = showSsh
+      ? this.hosts.filter((h) => {
+          if (this.hostFilter === 'x11' && !h.x11.enabled) return false;
+          if (
+            ['sshAgent', 'hardwareKeyFido2', 'openSshCertificate'].includes(this.hostFilter) &&
+            h.authChain.methods[0]?.type !== this.hostFilter
+          ) {
+            return false;
+          }
+          if (q) {
+            const hay = `${h.name} ${h.host} ${h.group} ${h.username}`.toLowerCase();
+            if (!hay.includes(q)) return false;
+          }
+          return true;
+        })
+      : [];
+
+    const filteredSerials = showSerial
+      ? this.serialProfiles.filter((p) => {
+          if (!q) return true;
+          const hay = `${p.name} ${p.portName} ${p.group} ${p.baudRate}`.toLowerCase();
+          return hay.includes(q);
+        })
+      : [];
+
+    if (filteredHosts.length === 0 && filteredSerials.length === 0) {
       listEl.innerHTML = `
         <div style="padding:24px 12px;text-align:center;color:var(--color-muted);font-size:12px;line-height:1.6">
-          ${this.hosts.length === 0 ? '暂无主机<br/>点击「+ 新建」添加 SSH 连接' : '未匹配到主机'}
+          ${totalAssets === 0 ? '暂无连接<br/>点击「+ 主机」或「+ 串口」添加会话' : '未匹配到连接配置'}
         </div>`;
       return;
     }
 
-    const groups = new Map<string, HostConfig[]>();
-    for (const h of filtered) {
+    type AssetEntry = { kind: 'ssh'; data: HostConfig } | { kind: 'serial'; data: SerialProfile };
+    const groups = new Map<string, AssetEntry[]>();
+    for (const h of filteredHosts) {
       const g = groups.get(h.group) ?? [];
-      g.push(h);
+      g.push({ kind: 'ssh', data: h });
       groups.set(h.group, g);
+    }
+    for (const p of filteredSerials) {
+      const g = groups.get(p.group) ?? [];
+      g.push({ kind: 'serial', data: p });
+      groups.set(p.group, g);
     }
 
     listEl.innerHTML = Array.from(groups.entries())
       .map(([gName, items]) => {
         const rows = items
-          .map((h) => {
-            const online = Array.from(this.sessions.values()).some((s) => s.info.hostId === h.id);
-            const authType = h.authChain.methods[0]?.type ?? 'password';
+          .map((item) => {
+            if (item.kind === 'ssh') {
+              const h = item.data;
+              const online = Array.from(this.sessions.values()).some((s) => s.kind === 'ssh' && s.info.hostId === h.id);
+              const authType = h.authChain.methods[0]?.type ?? 'password';
+              return `
+                <div class="host-item" data-host-id="${esc(h.id)}">
+                  <div class="host-row-top">
+                    <span class="status-dot ${online ? 'online' : 'offline'}"></span>
+                    <span class="host-name">${esc(h.name)}</span>
+                  </div>
+                  <div class="host-addr">${esc(h.username)}@${esc(h.host)}:${h.port}</div>
+                  <div class="host-tags">
+                    <span class="badge auth">${esc(AUTH_SHORT[authType] ?? '密码')}</span>
+                    ${h.x11.enabled ? `<span class="badge x11">X11${h.x11.trusted ? '·Y' : ''}</span>` : ''}
+                    ${h.proxyJump ? `<span class="badge neutral">跳板</span>` : ''}
+                  </div>
+                  <div class="host-hover-actions">
+                    <button class="host-act-btn connect" data-connect-id="${esc(h.id)}" title="建立 SSH 连接">▶</button>
+                    <button class="host-act-btn" data-edit-id="${esc(h.id)}" title="编辑主机">✎</button>
+                  </div>
+                </div>`;
+            }
+
+            const p = item.data;
+            const online = Array.from(this.sessions.values()).some(
+              (s) => s.kind === 'serial' && s.connected && s.info.profileId === p.id
+            );
             return `
-              <div class="host-item" data-host-id="${esc(h.id)}">
+              <div class="host-item" data-serial-id="${esc(p.id)}">
                 <div class="host-row-top">
                   <span class="status-dot ${online ? 'online' : 'offline'}"></span>
-                  <span class="host-name">${esc(h.name)}</span>
+                  <span class="host-name">${esc(p.name)}</span>
                 </div>
-                <div class="host-addr">${esc(h.username)}@${esc(h.host)}:${h.port}</div>
+                <div class="host-addr">${esc(p.portName)}</div>
                 <div class="host-tags">
-                  <span class="badge auth">${esc(AUTH_SHORT[authType] ?? '密码')}</span>
-                  ${h.x11.enabled ? `<span class="badge x11">X11${h.x11.trusted ? '·Y' : ''}</span>` : ''}
-                  ${h.proxyJump ? `<span class="badge neutral">跳板</span>` : ''}
+                  <span class="badge serial">串口</span>
+                  <span class="badge neutral mono">${p.baudRate} ${formatSerialFrame(p)}</span>
                 </div>
                 <div class="host-hover-actions">
-                  <button class="host-act-btn connect" data-connect-id="${esc(h.id)}" title="建立 SSH 连接">▶</button>
-                  <button class="host-act-btn" data-edit-id="${esc(h.id)}" title="编辑主机">✎</button>
+                  <button class="host-act-btn connect" data-connect-serial="${esc(p.id)}" title="打开串口终端">▶</button>
+                  <button class="host-act-btn" data-edit-serial="${esc(p.id)}" title="编辑串口配置">✎</button>
                 </div>
               </div>`;
           })
@@ -413,7 +694,7 @@ class RtermApp {
       })
       .join('');
 
-    listEl.querySelectorAll<HTMLElement>('.host-item').forEach((el) => {
+    listEl.querySelectorAll<HTMLElement>('.host-item[data-host-id]').forEach((el) => {
       el.addEventListener('click', (e) => {
         if ((e.target as HTMLElement).closest('[data-edit-id]')) return;
         const h = this.hosts.find((x) => x.id === el.dataset.hostId);
@@ -434,6 +715,28 @@ class RtermApp {
         this.hostModal.open(h, this.hosts);
       });
     });
+
+    listEl.querySelectorAll<HTMLElement>('.host-item[data-serial-id]').forEach((el) => {
+      el.addEventListener('click', (e) => {
+        if ((e.target as HTMLElement).closest('[data-edit-serial]')) return;
+        const p = this.serialProfiles.find((x) => x.id === el.dataset.serialId);
+        if (p) void this.connectToSerial(p);
+      });
+    });
+    listEl.querySelectorAll<HTMLButtonElement>('[data-connect-serial]').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const p = this.serialProfiles.find((x) => x.id === btn.dataset.connectSerial);
+        if (p) void this.connectToSerial(p);
+      });
+    });
+    listEl.querySelectorAll<HTMLButtonElement>('[data-edit-serial]').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const p = this.serialProfiles.find((x) => x.id === btn.dataset.editSerial) ?? null;
+        this.serialModal.open(p);
+      });
+    });
   }
 
   private async connectToHost(host: HostConfig): Promise<void> {
@@ -441,17 +744,17 @@ class RtermApp {
       showToast('当前为浏览器预览模式，请通过 Tauri 原生窗口连接真实 SSH 主机');
       return;
     }
-    if (this.connectingHostId !== null) {
+    if (this.connectingTargetId !== null) {
       return;
     }
-    this.connectingHostId = host.id;
+    this.connectingTargetId = host.id;
 
     let currentSessionId = '';
     // 缓冲 connectSession 返回前就到达的 MOTD 与首个 Shell 提示符字节
     const earlyChunks: Uint8Array[] = [];
     const onFrame = (paneId: string, bytes: Uint8Array) => {
       const tab = currentSessionId ? this.sessions.get(currentSessionId) : undefined;
-      if (!tab) {
+      if (!tab || tab.kind !== 'ssh') {
         earlyChunks.push(bytes.slice());
         return;
       }
@@ -471,7 +774,7 @@ class RtermApp {
         onResize: (cols, rows) => void terminalResize(info.sessionId, 'main', cols, rows)
       });
 
-      this.sessions.set(info.sessionId, { info, mainTerm, splitTerm: null });
+      this.sessions.set(info.sessionId, { kind: 'ssh', info, mainTerm, splitTerm: null });
       this.activeSessionId = info.sessionId;
       this.monitor.setSessionData(info.sessionId, []);
       this.setStatusbarRtt(null);
@@ -492,7 +795,152 @@ class RtermApp {
       this.handshakeModal.close();
       showToast(`连接失败：${String(e)}`);
     } finally {
-      this.connectingHostId = null;
+      this.connectingTargetId = null;
+    }
+  }
+
+  private writeSerialOutput(tab: SerialSessionTab, bytes: Uint8Array): void {
+    tab.rxBytes += bytes.byteLength;
+    if (tab.info.hexDisplay) {
+      tab.mainTerm.term.write(formatSerialHexDump(bytes));
+    } else {
+      tab.mainTerm.term.write(bytes);
+    }
+    if (this.activeSessionId === tab.info.sessionId) {
+      this.scheduleStatusbarRefresh();
+    }
+  }
+
+  private sendSerialBytes(tab: SerialSessionTab, raw: Uint8Array, echoInput: boolean): void {
+    if (!tab.connected) {
+      showToast('串口当前未连接，请先点击「重连」');
+      return;
+    }
+    if (raw.byteLength === 0) return;
+
+    if (echoInput && tab.info.localEcho) {
+      // 在终端本地回显输入内容（将回车规范化为 CRLF，退格擦除前一位）
+      let echo = '';
+      for (const b of raw) {
+        if (b === 0x0d || b === 0x0a) echo += '\r\n';
+        else if (b === 0x7f || b === 0x08) echo += '\b \b';
+        else echo += String.fromCharCode(b);
+      }
+      if (echo) tab.mainTerm.term.write(echo);
+    }
+
+    tab.txBytes += raw.byteLength;
+    if (this.activeSessionId === tab.info.sessionId) {
+      this.scheduleStatusbarRefresh();
+    }
+    void serialWrite(tab.info.sessionId, raw).catch((e) => {
+      showToast(`串口发送失败：${String(e)}`);
+    });
+  }
+
+  private async connectToSerial(profile: SerialProfile): Promise<void> {
+    if (!isTauriRuntime()) {
+      showToast('当前为浏览器预览模式，请通过 Tauri 原生窗口打开真实串口');
+      return;
+    }
+    if (this.connectingTargetId !== null) {
+      return;
+    }
+    this.connectingTargetId = profile.id;
+
+    let tabRef: SerialSessionTab | null = null;
+    const earlyChunks: Uint8Array[] = [];
+    const onFrame = (_paneId: string, bytes: Uint8Array) => {
+      if (!tabRef) {
+        earlyChunks.push(bytes.slice());
+        return;
+      }
+      this.writeSerialOutput(tabRef, bytes);
+    };
+
+    try {
+      const info = await serialConnect(profile, onFrame);
+      const mainTerm = createManagedTerminal({
+        fontSize: this.settings.terminalFontSize,
+        onData: (bytes) => {
+          if (!tabRef) return;
+          if (!tabRef.connected) return;
+          const mapped = applySerialLineEnding(bytes, tabRef.info.lineEnding);
+          this.sendSerialBytes(tabRef, mapped, true);
+        },
+        onResize: () => {
+          // 串口终端无远端 PTY 窗口尺寸协议
+        }
+      });
+
+      const tab: SerialSessionTab = {
+        kind: 'serial',
+        info,
+        mainTerm,
+        connected: true,
+        rxBytes: 0,
+        txBytes: 0,
+        sendBarOpen: false,
+        sendHexMode: false,
+        sendAppendNewline: true,
+        sendDraft: ''
+      };
+      tabRef = tab;
+
+      this.sessions.set(info.sessionId, tab);
+      this.activeSessionId = info.sessionId;
+      this.setView('workspace');
+      this.renderHosts();
+      this.renderTabs();
+      this.renderTerminals();
+      this.updateStatusbar();
+
+      mainTerm.term.writeln(
+        `\x1b[36m[串口已打开] ${info.portName} · ${info.baudRate} ${formatSerialFrame(info)} · ${FLOW_LABEL[info.flowControl] ?? info.flowControl}\x1b[0m`
+      );
+      for (const chunk of earlyChunks) {
+        this.writeSerialOutput(tab, chunk);
+      }
+      mainTerm.term.focus();
+
+      await this.syncActiveSessionPanels(info.sessionId);
+      showToast(`已打开串口 ${info.name}（${info.baudRate} ${formatSerialFrame(info)}）`);
+    } catch (e) {
+      showToast(`打开串口失败：${String(e)}`);
+    } finally {
+      this.connectingTargetId = null;
+    }
+  }
+
+  private async reconnectSerial(tab: SerialSessionTab): Promise<void> {
+    if (!isTauriRuntime() || this.connectingTargetId !== null) return;
+    const oldSid = tab.info.sessionId;
+    this.connectingTargetId = oldSid;
+
+    try {
+      const info = await serialConnect(serialInfoToProfile(tab.info), (_paneId, bytes) => {
+        this.writeSerialOutput(tab, bytes);
+      });
+      this.sessions.delete(oldSid);
+      tab.info = info;
+      tab.connected = true;
+      this.sessions.set(info.sessionId, tab);
+      if (this.activeSessionId === oldSid) {
+        this.activeSessionId = info.sessionId;
+      }
+      tab.mainTerm.term.writeln(
+        `\r\n\x1b[32m[串口已重连] ${info.portName} · ${info.baudRate} ${formatSerialFrame(info)}\x1b[0m`
+      );
+      this.renderHosts();
+      this.renderTabs();
+      this.renderTerminals();
+      this.updateStatusbar();
+      tab.mainTerm.term.focus();
+      showToast(`已重新连接 ${info.name}`);
+    } catch (e) {
+      showToast(`串口重连失败：${String(e)}`);
+    } finally {
+      this.connectingTargetId = null;
     }
   }
 
@@ -505,14 +953,24 @@ class RtermApp {
     }
 
     strip.innerHTML = Array.from(this.sessions.values())
-      .map(
-        (t) => `
-      <div class="session-tab ${t.info.sessionId === this.activeSessionId ? 'active' : ''}" data-sid="${esc(t.info.sessionId)}">
-        <span class="tab-dot ${t.info.x11Enabled ? 'x11-active' : ''}"></span>
-        <span class="tab-title">${esc(t.info.hostName)}</span>
-        <button class="tab-close" data-close-sid="${esc(t.info.sessionId)}" title="断开并关闭">×</button>
-      </div>`
-      )
+      .map((t) => {
+        const sid = t.info.sessionId;
+        const title = t.kind === 'ssh' ? t.info.hostName : `${t.info.name} (${t.info.baudRate})`;
+        const dotCls =
+          t.kind === 'serial'
+            ? t.connected
+              ? 'serial-active'
+              : ''
+            : t.info.x11Enabled
+            ? 'x11-active'
+            : '';
+        return `
+          <div class="session-tab ${sid === this.activeSessionId ? 'active' : ''}" data-sid="${esc(sid)}">
+            <span class="tab-dot ${dotCls}" ${t.kind === 'serial' && !t.connected ? 'style="background:var(--color-muted)"' : ''}></span>
+            <span class="tab-title">${esc(title)}</span>
+            <button class="tab-close" data-close-sid="${esc(sid)}" title="断开并关闭">×</button>
+          </div>`;
+      })
       .join('');
 
     strip.querySelectorAll<HTMLElement>('.session-tab').forEach((el) => {
@@ -523,9 +981,7 @@ class RtermApp {
         this.renderTabs();
         this.renderTerminals();
         this.updateStatusbar();
-        if (this.activeSessionId) {
-          await this.syncActiveSessionPanels(this.activeSessionId);
-        }
+        await this.syncActiveSessionPanels(this.activeSessionId);
       });
     });
 
@@ -536,9 +992,15 @@ class RtermApp {
         const tab = this.sessions.get(sid);
         if (tab) {
           tab.mainTerm.dispose();
-          tab.splitTerm?.dispose();
+          if (tab.kind === 'ssh') tab.splitTerm?.dispose();
           this.sessions.delete(sid);
-          if (isTauriRuntime()) void disconnectSession(sid);
+          if (isTauriRuntime()) {
+            if (tab.kind === 'serial') {
+              if (tab.connected) void serialDisconnect(sid);
+            } else {
+              void disconnectSession(sid);
+            }
+          }
         }
         if (this.activeSessionId === sid) {
           this.activeSessionId = this.sessions.keys().next().value ?? null;
@@ -549,6 +1011,205 @@ class RtermApp {
         this.updateStatusbar();
         await this.syncActiveSessionPanels(this.activeSessionId);
       });
+    });
+  }
+
+  private renderSerialPane(split: HTMLElement, tab: SerialSessionTab): void {
+    split.classList.remove('is-split');
+    const pane = document.createElement('div');
+    pane.className = 'term-pane';
+
+    const baudOptions = BAUD_PRESETS.includes(tab.info.baudRate)
+      ? BAUD_PRESETS
+      : [...BAUD_PRESETS, tab.info.baudRate].sort((a, b) => a - b);
+
+    const head = document.createElement('div');
+    head.className = 'term-header';
+    head.innerHTML = `
+      <div class="term-header-left">
+        <span class="status-dot ${tab.connected ? 'online' : 'offline'}"></span>
+        <span class="term-host-pill">${esc(tab.info.name)}</span>
+        <span class="term-meta">${esc(tab.info.portName)}</span>
+        <select class="term-baud-select" id="serial-baud-sel" title="热切换波特率" ${tab.connected ? '' : 'disabled'}>
+          ${baudOptions.map((b) => `<option value="${b}" ${b === tab.info.baudRate ? 'selected' : ''}>${b}</option>`).join('')}
+        </select>
+        <span class="term-meta">${formatSerialFrame(tab.info)}</span>
+      </div>
+      <div class="term-header-right">
+        <button class="term-cmd-chip ${tab.info.dtr ? 'active' : ''}" id="ser-btn-dtr" title="切换 DTR 信号" ${tab.connected ? '' : 'disabled'}>DTR</button>
+        <button class="term-cmd-chip ${tab.info.rts ? 'active' : ''}" id="ser-btn-rts" title="切换 RTS 信号" ${tab.connected ? '' : 'disabled'}>RTS</button>
+        <button class="term-cmd-chip" id="ser-btn-break" title="发送 250ms Break 中断信号" ${tab.connected ? '' : 'disabled'}>Break</button>
+        <button class="term-cmd-chip ${tab.info.localEcho ? 'active' : ''}" id="ser-btn-echo" title="切换本地回显">回显</button>
+        <button class="term-cmd-chip" id="ser-btn-eol" title="循环切换发送行尾 (CR/LF/CRLF)">${EOL_LABEL[tab.info.lineEnding]}</button>
+        <button class="term-cmd-chip ${tab.info.hexDisplay ? 'active' : ''}" id="ser-btn-hex" title="切换十六进制接收显示">HEX</button>
+        <button class="term-cmd-chip ${tab.sendBarOpen ? 'active' : ''}" id="ser-btn-sendbar" title="展开/收起底部快捷发送栏">发送栏</button>
+        <button class="term-cmd-chip" id="ser-btn-clear" title="清空终端显示">清屏</button>
+        <button class="term-cmd-chip" id="ser-btn-conn" title="${tab.connected ? '断开串口' : '重新连接串口'}">${tab.connected ? '断开' : '重连'}</button>
+      </div>`;
+
+    const body = document.createElement('div');
+    body.className = 'term-body';
+    pane.appendChild(head);
+    pane.appendChild(body);
+
+    if (tab.sendBarOpen) {
+      const bar = document.createElement('div');
+      bar.className = 'serial-send-bar';
+      bar.innerHTML = `
+        <input class="serial-send-input" id="ser-send-input" type="text" value="${esc(tab.sendDraft)}" placeholder="${tab.sendHexMode ? '输入十六进制字节，例如：AA 55 01 0D 0A' : '输入要发送的文本指令，回车发送…'}" ${tab.connected ? '' : 'disabled'} />
+        <button class="term-cmd-chip ${tab.sendHexMode ? 'active' : ''}" id="ser-send-hex" title="以十六进制字节解析发送">HEX</button>
+        <button class="term-cmd-chip ${tab.sendAppendNewline ? 'active' : ''}" id="ser-send-eol" title="文本发送时自动附加行尾 ${EOL_LABEL[tab.info.lineEnding]}">附加换行</button>
+        <button class="btn primary sm" id="ser-send-btn" ${tab.connected ? '' : 'disabled'}>发送</button>`;
+      pane.appendChild(bar);
+
+      const input = bar.querySelector<HTMLInputElement>('#ser-send-input')!;
+      const doSend = () => {
+        if (!tab.connected) {
+          showToast('串口当前未连接，请先点击「重连」');
+          return;
+        }
+        const text = input.value;
+        tab.sendDraft = text;
+        let payload: Uint8Array;
+        if (tab.sendHexMode) {
+          const parsed = parseHexBytes(text);
+          if (!parsed) {
+            showToast('HEX 格式无效：请输入偶数位 0-9/A-F 字符（支持空格分隔）');
+            return;
+          }
+          payload = parsed;
+        } else {
+          const raw = utf8Encoder.encode(text);
+          if (tab.sendAppendNewline) {
+            const eol = EOL_BYTES[tab.info.lineEnding];
+            payload = new Uint8Array(raw.length + eol.length);
+            payload.set(raw, 0);
+            payload.set(eol, raw.length);
+          } else {
+            payload = raw;
+          }
+        }
+        if (payload.byteLength === 0) return;
+        this.sendSerialBytes(tab, payload, !tab.sendHexMode);
+      };
+
+      input.addEventListener('input', () => {
+        tab.sendDraft = input.value;
+      });
+      input.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          doSend();
+        }
+      });
+      bar.querySelector('#ser-send-btn')?.addEventListener('click', doSend);
+      bar.querySelector('#ser-send-hex')?.addEventListener('click', () => {
+        tab.sendHexMode = !tab.sendHexMode;
+        this.renderTerminals();
+      });
+      bar.querySelector('#ser-send-eol')?.addEventListener('click', () => {
+        tab.sendAppendNewline = !tab.sendAppendNewline;
+        this.renderTerminals();
+      });
+    }
+
+    split.appendChild(pane);
+    tab.mainTerm.mount(body);
+    window.requestAnimationFrame(() => tab.mainTerm.refit());
+
+    head.querySelector<HTMLSelectElement>('#serial-baud-sel')?.addEventListener('change', async (e) => {
+      const sel = e.target as HTMLSelectElement;
+      const nextBaud = Number(sel.value);
+      try {
+        await serialSetBaudRate(tab.info.sessionId, nextBaud);
+        tab.info.baudRate = nextBaud;
+        this.renderTabs();
+        this.updateStatusbar();
+        showToast(`波特率已切换为 ${nextBaud}`);
+      } catch (err) {
+        sel.value = String(tab.info.baudRate);
+        showToast(`切换波特率失败：${String(err)}`);
+      }
+    });
+
+    head.querySelector('#ser-btn-dtr')?.addEventListener('click', async () => {
+      try {
+        const [dtr, rts] = await serialSetSignals(tab.info.sessionId, !tab.info.dtr, undefined);
+        tab.info.dtr = dtr;
+        tab.info.rts = rts;
+        head.querySelector('#ser-btn-dtr')?.classList.toggle('active', dtr);
+        this.updateStatusbar();
+      } catch (err) {
+        showToast(`切换 DTR 失败：${String(err)}`);
+      }
+    });
+
+    head.querySelector('#ser-btn-rts')?.addEventListener('click', async () => {
+      try {
+        const [dtr, rts] = await serialSetSignals(tab.info.sessionId, undefined, !tab.info.rts);
+        tab.info.dtr = dtr;
+        tab.info.rts = rts;
+        head.querySelector('#ser-btn-rts')?.classList.toggle('active', rts);
+        this.updateStatusbar();
+      } catch (err) {
+        showToast(`切换 RTS 失败：${String(err)}`);
+      }
+    });
+
+    head.querySelector('#ser-btn-break')?.addEventListener('click', async () => {
+      try {
+        await serialSendBreak(tab.info.sessionId, 250);
+        showToast('已发送 250ms Break 信号');
+      } catch (err) {
+        showToast(`发送 Break 失败：${String(err)}`);
+      }
+    });
+
+    head.querySelector('#ser-btn-echo')?.addEventListener('click', () => {
+      tab.info.localEcho = !tab.info.localEcho;
+      head.querySelector('#ser-btn-echo')?.classList.toggle('active', tab.info.localEcho);
+      showToast(tab.info.localEcho ? '已开启本地回显' : '已关闭本地回显');
+    });
+
+    head.querySelector('#ser-btn-eol')?.addEventListener('click', () => {
+      const idx = EOL_ORDER.indexOf(tab.info.lineEnding);
+      tab.info.lineEnding = EOL_ORDER[(idx + 1) % EOL_ORDER.length];
+      const btn = head.querySelector('#ser-btn-eol');
+      if (btn) btn.textContent = EOL_LABEL[tab.info.lineEnding];
+      this.updateStatusbar();
+    });
+
+    head.querySelector('#ser-btn-hex')?.addEventListener('click', () => {
+      tab.info.hexDisplay = !tab.info.hexDisplay;
+      head.querySelector('#ser-btn-hex')?.classList.toggle('active', tab.info.hexDisplay);
+      showToast(tab.info.hexDisplay ? '已切换为 HEX 十六进制显示' : '已切换为文本显示');
+    });
+
+    head.querySelector('#ser-btn-sendbar')?.addEventListener('click', () => {
+      tab.sendBarOpen = !tab.sendBarOpen;
+      this.renderTerminals();
+    });
+
+    head.querySelector('#ser-btn-clear')?.addEventListener('click', () => {
+      tab.mainTerm.term.clear();
+    });
+
+    head.querySelector('#ser-btn-conn')?.addEventListener('click', async () => {
+      if (tab.connected) {
+        try {
+          await serialDisconnect(tab.info.sessionId);
+          tab.connected = false;
+          tab.mainTerm.term.writeln('\r\n\x1b[33m[串口已手动断开]\x1b[0m');
+          this.renderHosts();
+          this.renderTabs();
+          this.renderTerminals();
+          this.updateStatusbar();
+        } catch (err) {
+          showToast(`断开串口失败：${String(err)}`);
+        }
+      } else {
+        await this.reconnectSerial(tab);
+      }
     });
   }
 
@@ -564,15 +1225,22 @@ class RtermApp {
         <div class="empty-state">
           <div class="brand-glyph" style="width:42px;height:42px;font-size:18px;border-radius:10px">&gt;_</div>
           <div class="empty-state-title">欢迎使用 rterm</div>
-          <div class="empty-state-desc">纯 Rust 异步内核（russh 0.67 + russh-sftp 4.0），原生整合 6 类 SSH 认证回退链、MIT-MAGIC-COOKIE-1 安全 X11 转发代理、BLAKE3 断点续传 SFTP 与零侵入实时性能监控。</div>
-          <div style="display:flex;gap:8px;margin-top:4px">
+          <div class="empty-state-desc">纯 Rust 异步内核（russh 0.67 + russh-sftp 4.0 + serialport），原生整合 6 类 SSH 认证回退链、安全 X11 转发代理、BLAKE3 断点续传 SFTP、实时性能监控与跨平台串口终端。</div>
+          <div style="display:flex;gap:8px;margin-top:4px;flex-wrap:wrap;justify-content:center">
             <button class="btn primary" id="empty-new-host">+ 新建 SSH 主机连接</button>
+            <button class="btn" id="empty-new-serial">+ 打开串口终端</button>
             <button class="btn" id="empty-open-vault">打开密钥库 (Vault)</button>
           </div>
-          ${!isTauriRuntime() ? '<div class="badge warn" style="margin-top:6px">浏览器预览模式：请在 Tauri 桌面应用中执行真实 SSH 连接</div>' : ''}
+          ${!isTauriRuntime() ? '<div class="badge warn" style="margin-top:6px">浏览器预览模式：请在 Tauri 桌面应用中执行真实 SSH / 串口连接</div>' : ''}
         </div>`;
       split.querySelector('#empty-new-host')?.addEventListener('click', () => this.hostModal.open(null, this.hosts));
+      split.querySelector('#empty-new-serial')?.addEventListener('click', () => this.serialModal.open(null));
       split.querySelector('#empty-open-vault')?.addEventListener('click', () => this.setView('vault'));
+      return;
+    }
+
+    if (tab.kind === 'serial') {
+      this.renderSerialPane(split, tab);
       return;
     }
 
@@ -617,6 +1285,10 @@ class RtermApp {
       showToast('请先连接一个 SSH 会话后再分屏');
       return;
     }
+    if (tab.kind === 'serial') {
+      showToast('串口终端不支持多通道分屏，仅 SSH 会话支持');
+      return;
+    }
     if (tab.splitTerm) {
       tab.splitTerm.dispose();
       tab.splitTerm = null;
@@ -641,6 +1313,10 @@ class RtermApp {
     const algo = document.getElementById('sb-algo');
     const auth = document.getElementById('sb-auth');
     const x11 = document.getElementById('sb-x11');
+    const sftp = document.getElementById('sb-sftp');
+    const rtt = document.getElementById('sb-rtt');
+    const eol = document.getElementById('sb-eol');
+
     if (!tab) {
       if (algo) algo.textContent = 'russh 0.67 · 就绪';
       if (auth) auth.textContent = '未连接';
@@ -648,8 +1324,25 @@ class RtermApp {
         x11.textContent = `X11 · ${this.x11ActiveCount} 通道`;
         x11.classList.remove('x11-on');
       }
+      if (sftp) sftp.textContent = 'SFTP 空闲';
+      if (rtt) rtt.textContent = '-- ms';
+      if (eol) eol.textContent = 'UTF-8 · LF';
       return;
     }
+
+    if (tab.kind === 'serial') {
+      if (algo) algo.textContent = `serial · ${tab.info.baudRate} ${formatSerialFrame(tab.info)} · ${FLOW_LABEL[tab.info.flowControl] ?? tab.info.flowControl}`;
+      if (auth) auth.textContent = tab.connected ? '串口已连接' : '串口已断开';
+      if (x11) {
+        x11.textContent = `DTR:${tab.info.dtr ? 'H' : 'L'} · RTS:${tab.info.rts ? 'H' : 'L'}`;
+        x11.classList.remove('x11-on');
+      }
+      if (sftp) sftp.textContent = `RX ${fmtBytes(tab.rxBytes)} / TX ${fmtBytes(tab.txBytes)}`;
+      if (rtt) rtt.textContent = 'SERIAL';
+      if (eol) eol.textContent = `UTF-8 · ${EOL_LABEL[tab.info.lineEnding]}`;
+      return;
+    }
+
     if (algo) algo.textContent = `russh · ${tab.info.kexAlgorithm || 'kex'} · ${tab.info.cipherAlgorithm || 'cipher'}`;
     if (auth) auth.textContent = tab.info.authUsed;
     if (x11) {
@@ -658,6 +1351,7 @@ class RtermApp {
         : 'X11 未启用';
       x11.classList.toggle('x11-on', tab.info.x11Enabled);
     }
+    if (eol) eol.textContent = 'UTF-8 · LF';
   }
 
   private openCmdK(): void {
@@ -675,7 +1369,13 @@ class RtermApp {
     const q = query.trim().toLowerCase();
     const actions: { label: string; tag: string; run: () => void }[] = [
       ...this.hosts.map((h) => ({ label: `连接主机 · ${h.name}`, tag: h.host, run: () => void this.connectToHost(h) })),
+      ...this.serialProfiles.map((p) => ({
+        label: `打开串口 · ${p.name}`,
+        tag: `${p.portName} · ${p.baudRate}`,
+        run: () => void this.connectToSerial(p)
+      })),
       { label: '新建 SSH 主机连接', tag: '操作', run: () => this.hostModal.open(null, this.hosts) },
+      { label: '新建串口终端连接', tag: '串口', run: () => this.serialModal.open(null) },
       { label: '打开密钥与凭据库 (Vault)', tag: '视图', run: () => this.setView('vault') },
       { label: '打开 X11 与端口转发', tag: '视图', run: () => this.setView('tunnels') },
       {
@@ -709,7 +1409,13 @@ class RtermApp {
       btn.addEventListener('click', () => this.setView(btn.dataset.view as 'workspace' | 'vault' | 'tunnels' | 'settings'));
     });
     document.getElementById('btn-new-host')?.addEventListener('click', () => this.hostModal.open(null, this.hosts));
+    document.getElementById('btn-new-serial')?.addEventListener('click', () => this.serialModal.open(null));
     document.getElementById('btn-sidebar-add')?.addEventListener('click', () => this.hostModal.open(null, this.hosts));
+    document.getElementById('btn-sidebar-add-serial')?.addEventListener('click', () => this.serialModal.open(null));
+    document.getElementById('env-serial-row')?.addEventListener('click', () => {
+      void this.refreshSerialEnvCount();
+      this.serialModal.open(null);
+    });
     document.getElementById('btn-cmdk')?.addEventListener('click', () => this.openCmdK());
     document.getElementById('cmdk-input')?.addEventListener('input', (e) => this.renderCmdKList((e.target as HTMLInputElement).value));
     document.getElementById('btn-app-update')?.addEventListener('click', () => {
@@ -726,29 +1432,39 @@ class RtermApp {
     document.getElementById('sb-x11')?.addEventListener('click', () => this.setView('tunnels'));
     document.getElementById('btn-toggle-split')?.addEventListener('click', () => void this.toggleSplit());
     document.getElementById('btn-toggle-sftp')?.addEventListener('click', () => {
+      const active = this.activeSessionId ? this.sessions.get(this.activeSessionId) : null;
+      if (active?.kind === 'serial') {
+        showToast('串口会话不提供 SFTP 面板，仅 SSH 会话支持');
+        return;
+      }
       this.sftpOpen = !this.sftpOpen;
       this.sftp.setVisible(this.sftpOpen);
       document.getElementById('btn-toggle-sftp')?.classList.toggle('active', this.sftpOpen);
       window.requestAnimationFrame(() => {
         const tab = this.activeSessionId ? this.sessions.get(this.activeSessionId) : null;
         tab?.mainTerm.refit();
-        tab?.splitTerm?.refit();
+        if (tab?.kind === 'ssh') tab.splitTerm?.refit();
       });
     });
     document.getElementById('sftp-drawer')?.addEventListener('transitionend', (e) => {
       if ((e as TransitionEvent).propertyName !== 'height') return;
       const tab = this.activeSessionId ? this.sessions.get(this.activeSessionId) : null;
       tab?.mainTerm.refit();
-      tab?.splitTerm?.refit();
+      if (tab?.kind === 'ssh') tab.splitTerm?.refit();
     });
     document.getElementById('btn-toggle-monitor')?.addEventListener('click', () => {
+      const active = this.activeSessionId ? this.sessions.get(this.activeSessionId) : null;
+      if (active?.kind === 'serial') {
+        showToast('串口会话不提供性能监控面板，仅 SSH 会话支持');
+        return;
+      }
       this.monitorOpen = !this.monitorOpen;
       this.monitor.setVisible(this.monitorOpen);
       document.getElementById('btn-toggle-monitor')?.classList.toggle('active', this.monitorOpen);
       window.requestAnimationFrame(() => {
         const tab = this.activeSessionId ? this.sessions.get(this.activeSessionId) : null;
         tab?.mainTerm.refit();
-        tab?.splitTerm?.refit();
+        if (tab?.kind === 'ssh') tab.splitTerm?.refit();
       });
     });
     document.getElementById('btn-toggle-theme')?.addEventListener('click', () => {
