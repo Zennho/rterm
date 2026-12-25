@@ -2,6 +2,17 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 规范与语义化版本控制（SemVer）。
 
+## [0.1.2] - 2026-12-25
+
+### 修复 (Fixed)
+- **非交互 SSH `exec` 残缺 `PATH` 导致监控失效**：针对部分 Linux 服务器报错 `sh: command not found` 的问题，将探针入口改为绝对路径 `/bin/sh -c`，并在脚本首行补全标准系统 `PATH`（`/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH`）。
+- **探针跨 Shell 兼容性与防挂起**：将 `UNIVERSAL_PROBE_CMD` 重构为单行、无嵌套反斜杠转义、无 `awk` 依赖的命令，为 `df` 增加 `-l`（仅本地文件系统）与 `timeout 2` 保护，并将 `PRETTY_NAME=` 清洗、`df -Pk`/`df -Pkl` 虚拟文件系统过滤及 `ps` 表头/BusyBox 回退全部移至 Rust 侧解析。
+- **前端监控与 RTT 同步**：修复关闭当前标签后剩余标签未同步监控面板/SFTP，以及切换或断开会话时底部状态栏 `#sb-rtt` 残留旧数值的问题。
+
+### 新增与优化 (Added & Changed)
+- **监控异常诊断卡片**：新增 `SessionEvent::MonitorError` 事件与前端诊断展示，采集失败时不再无限卡在「正在采集首帧性能数据…」，直接显示具体原因（如远端拒绝 `exec`、stderr 详情等）并在连续失败时自动退避重试。
+- **首帧即时采集与通道回收**：性能监控首帧改为连接后 120ms 立即采集（无需先等待 2 秒），每次采样结束显式关闭远端通道防止耗尽 `MaxSessions`，同时将 `/proc/meminfo` 读取行数扩充至 36 行避免新内核截断 Swap 信息。
+
 ## [0.1.1] - 2026-12-25
 
 ### 新增 (Added)

@@ -82,7 +82,7 @@ Multi-factor auth fallback · Secure X11 forwarding proxy · Resumable SFTP (BLA
 
 Grab the latest artifact from [GitHub Releases](https://github.com/Zennho/rterm/releases/latest):
 
-- **macOS (Apple Silicon `aarch64`)**: `rterm-0.1.1-macos-aarch64.dmg` (drag `rterm.app` into `/Applications`).
+- **macOS (Apple Silicon `aarch64`)**: `rterm_0.1.2_aarch64.dmg` (drag `rterm.app` into `/Applications`).
 - **Auto-update**: Starting from `v0.1.1`, rterm automatically checks GitHub Releases (`latest.json` with Minisign signature verification) and downloads updates silently in the background.
 - Verify checksums with `shasum -a 256 -c SHA256SUMS.txt`.
 - If macOS Gatekeeper flags the unsigned preview build, clear the quarantine attribute: `xattr -cr /Applications/rterm.app`.

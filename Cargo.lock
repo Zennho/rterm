@@ -3898,7 +3898,7 @@ dependencies = [
 
 [[package]]
 name = "rterm-auth"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "async-trait",
  "chrono",
@@ -3914,7 +3914,7 @@ dependencies = [
 
 [[package]]
 name = "rterm-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "dirs 6.0.0",
  "keyring",
@@ -3927,7 +3927,7 @@ dependencies = [
 
 [[package]]
 name = "rterm-desktop"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "async-trait",
  "dirs 6.0.0",
@@ -3950,14 +3950,14 @@ dependencies = [
 
 [[package]]
 name = "rterm-monitor"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "rterm-core",
 ]
 
 [[package]]
 name = "rterm-sftp"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "blake3",
  "rterm-core",
@@ -3970,7 +3970,7 @@ dependencies = [
 
 [[package]]
 name = "rterm-ssh"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "async-trait",
  "chrono",
@@ -3991,7 +3991,7 @@ dependencies = [
 
 [[package]]
 name = "rterm-x11"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "getrandom 0.3.4",
  "hex",

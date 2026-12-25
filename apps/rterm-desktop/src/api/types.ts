@@ -240,6 +240,7 @@ export type SessionEvent =
   | { event: 'challengeIssued'; sessionId: string; challenge: AuthChallenge }
   | { event: 'sessionReady'; info: SessionInfo }
   | { event: 'metricsUpdated'; snapshot: HostMetricsSnapshot }
+  | { event: 'monitorError'; sessionId: string; message: string }
   | { event: 'transferUpdated'; progress: TransferProgress }
   | { event: 'x11ChannelOpened'; stats: X11ChannelStats }
   | { event: 'x11ChannelClosed'; sessionId: string; channelId: number; bytesTx: number; bytesRx: number }

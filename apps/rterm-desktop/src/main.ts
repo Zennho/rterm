@@ -262,9 +262,10 @@ class RtermApp {
     } else if (evt.event === 'metricsUpdated') {
       this.monitor.pushSnapshot(evt.snapshot);
       if (evt.snapshot.sessionId === this.activeSessionId) {
-        const rtt = document.getElementById('sb-rtt');
-        if (rtt) rtt.textContent = `${evt.snapshot.rttMs} ms`;
+        this.setStatusbarRtt(evt.snapshot.rttMs);
       }
+    } else if (evt.event === 'monitorError') {
+      this.monitor.setError(evt.sessionId, evt.message);
     } else if (evt.event === 'transferUpdated') {
       this.sftp.upsertTransfer(evt.progress);
     } else if (evt.event === 'x11ChannelOpened') {
@@ -280,6 +281,25 @@ class RtermApp {
         tab.mainTerm.term.writeln(`\r\n\x1b[33m[连接已断开] ${evt.reason}\x1b[0m`);
       }
     }
+  }
+
+  private setStatusbarRtt(rttMs: number | null): void {
+    const rtt = document.getElementById('sb-rtt');
+    if (rtt) rtt.textContent = rttMs === null ? '-- ms' : `${rttMs} ms`;
+  }
+
+  private async syncActiveSessionPanels(sessionId: string | null, mergeExisting = false): Promise<void> {
+    if (!sessionId) {
+      this.monitor.setSessionData(null, []);
+      this.setStatusbarRtt(null);
+      await this.sftp.setSession(null);
+      return;
+    }
+    const tab = this.sessions.get(sessionId);
+    const hist = await monitorGetHistory(sessionId).catch(() => []);
+    this.monitor.setSessionData(sessionId, hist, mergeExisting);
+    this.setStatusbarRtt(hist.length > 0 ? hist[hist.length - 1].rttMs : null);
+    await this.sftp.setSession(sessionId, tab?.info.remoteRoot ?? '.');
   }
 
   private updateX11Badge(): void {
@@ -453,6 +473,8 @@ class RtermApp {
 
       this.sessions.set(info.sessionId, { info, mainTerm, splitTerm: null });
       this.activeSessionId = info.sessionId;
+      this.monitor.setSessionData(info.sessionId, []);
+      this.setStatusbarRtt(null);
       this.setView('workspace');
       this.renderHosts();
       this.renderTabs();
@@ -464,9 +486,7 @@ class RtermApp {
       }
       mainTerm.term.focus();
 
-      const hist = await monitorGetHistory(info.sessionId).catch(() => []);
-      this.monitor.setSessionData(info.sessionId, hist);
-      await this.sftp.setSession(info.sessionId, info.remoteRoot);
+      await this.syncActiveSessionPanels(info.sessionId, true);
       showToast(`已连接 ${info.hostName}（${info.authUsed}）`);
     } catch (e) {
       this.handshakeModal.close();
@@ -504,10 +524,7 @@ class RtermApp {
         this.renderTerminals();
         this.updateStatusbar();
         if (this.activeSessionId) {
-          const tab = this.sessions.get(this.activeSessionId);
-          const hist = await monitorGetHistory(this.activeSessionId).catch(() => []);
-          this.monitor.setSessionData(this.activeSessionId, hist);
-          await this.sftp.setSession(this.activeSessionId, tab?.info.remoteRoot ?? '.');
+          await this.syncActiveSessionPanels(this.activeSessionId);
         }
       });
     });
@@ -530,10 +547,7 @@ class RtermApp {
         this.renderTabs();
         this.renderTerminals();
         this.updateStatusbar();
-        if (!this.activeSessionId) {
-          this.monitor.setSessionData(null, []);
-          await this.sftp.setSession(null);
-        }
+        await this.syncActiveSessionPanels(this.activeSessionId);
       });
     });
   }

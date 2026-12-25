@@ -505,6 +505,10 @@ pub enum SessionEvent {
     MetricsUpdated {
         snapshot: HostMetricsSnapshot,
     },
+    MonitorError {
+        session_id: String,
+        message: String,
+    },
     TransferUpdated {
         progress: TransferProgress,
     },

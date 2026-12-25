@@ -117,6 +117,14 @@ mod tests {
         })
         .unwrap();
         assert!(evt_json.contains("\"sessionId\""));
+
+        let mon_err_json = serde_json::to_string(&SessionEvent::MonitorError {
+            session_id: "s-2".to_owned(),
+            message: "exec failed".to_owned(),
+        })
+        .unwrap();
+        assert!(mon_err_json.contains("\"monitorError\""));
+        assert!(mon_err_json.contains("\"sessionId\""));
     }
 
     #[test]

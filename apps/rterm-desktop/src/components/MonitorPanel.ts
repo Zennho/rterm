@@ -9,6 +9,7 @@ export class MonitorPanel {
   private paused = false;
   private currentSessionId: string | null = null;
   private history: HostMetricsSnapshot[] = [];
+  private lastError: string | null = null;
 
   constructor(root: HTMLElement) {
     this.root = root;
@@ -20,14 +21,31 @@ export class MonitorPanel {
     if (visible) this.redrawCharts();
   }
 
-  public setSessionData(sessionId: string | null, history: HostMetricsSnapshot[]): void {
+  public setSessionData(
+    sessionId: string | null,
+    history: HostMetricsSnapshot[],
+    mergeExisting = false
+  ): void {
+    if (this.currentSessionId !== sessionId) {
+      this.lastError = null;
+    }
+    if (mergeExisting && this.currentSessionId === sessionId && history.length === 0 && this.history.length > 0) {
+      return;
+    }
     this.currentSessionId = sessionId;
     this.history = history;
     this.updateView();
   }
 
+  public setError(sessionId: string, message: string): void {
+    if (this.currentSessionId !== sessionId) return;
+    this.lastError = message;
+    this.updateView();
+  }
+
   public pushSnapshot(snapshot: HostMetricsSnapshot): void {
     if (this.currentSessionId !== snapshot.sessionId) return;
+    this.lastError = null;
     this.history.push(snapshot);
     if (this.history.length > 300) this.history.shift();
     this.updateView();
@@ -109,7 +127,7 @@ export class MonitorPanel {
     const dot = this.root.querySelector('#mon-live-dot');
     if (!dot) return;
     if (!this.currentSessionId) dot.className = 'status-dot offline';
-    else if (this.paused) dot.className = 'status-dot busy';
+    else if (this.paused || this.lastError) dot.className = 'status-dot busy';
     else dot.className = 'status-dot online';
   }
 
@@ -120,6 +138,15 @@ export class MonitorPanel {
 
     const latest = this.history[this.history.length - 1];
     if (!this.currentSessionId || !latest) {
+      if (this.currentSessionId && this.lastError) {
+        body.innerHTML = `
+          <div class="mon-block" style="padding:18px 14px;text-align:center;color:var(--color-muted);gap:8px">
+            <div style="font-weight:600;color:var(--color-warning)">性能监控暂不可用</div>
+            <div style="font-size:11px;line-height:1.5;color:var(--color-text-secondary);word-break:break-word;user-select:text">${esc(this.lastError)}</div>
+            <div style="font-size:10.5px;line-height:1.45">将自动退避重试；请检查远端 SSH 是否允许 exec 通道、Shell 环境及 /proc 读取权限。</div>
+          </div>`;
+        return;
+      }
       body.innerHTML = `
         <div class="mon-block" style="padding:20px 14px;text-align:center;color:var(--color-muted)">
           <div style="font-weight:600;color:var(--color-text-secondary)">${this.currentSessionId ? '正在采集首帧性能数据…' : '未连接活跃会话'}</div>

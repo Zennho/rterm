@@ -605,8 +605,18 @@ fn spawn_monitor_loop(
 ) {
     tokio::spawn(async move {
         let mut prev: Option<RawCounters> = None;
+        let mut first_tick = true;
+        let mut consecutive_failures: u32 = 0;
         loop {
-            let sleep_dur = Duration::from_secs(interval_secs.load(Ordering::Relaxed).max(1));
+            let base_secs = interval_secs.load(Ordering::Relaxed).max(1);
+            let sleep_dur = if first_tick {
+                first_tick = false;
+                Duration::from_millis(120)
+            } else if consecutive_failures >= 3 {
+                Duration::from_secs(base_secs.max(6))
+            } else {
+                Duration::from_secs(base_secs)
+            };
             tokio::select! {
                 _ = cancel.cancelled() => break,
                 _ = tokio::time::sleep(sleep_dur) => {}
@@ -617,13 +627,31 @@ fn spawn_monitor_loop(
             let started = Instant::now();
             let exec_res = run_probe_exec(&handle).await;
             let rtt_ms = started.elapsed().as_millis() as u32;
-            if let Ok(output) = exec_res
-                && let Ok((snapshot, counters)) =
-                    parse_probe_output(&session_id, &output, prev.as_ref(), rtt_ms)
-            {
-                prev = Some(counters);
-                history.lock().await.push(snapshot.clone());
-                (on_event)(SessionEvent::MetricsUpdated { snapshot });
+            match exec_res {
+                Ok(output) => match parse_probe_output(&session_id, &output, prev.as_ref(), rtt_ms) {
+                    Ok((snapshot, counters)) => {
+                        consecutive_failures = 0;
+                        prev = Some(counters);
+                        history.lock().await.push(snapshot.clone());
+                        (on_event)(SessionEvent::MetricsUpdated { snapshot });
+                    }
+                    Err(e) => {
+                        consecutive_failures = consecutive_failures.saturating_add(1);
+                        tracing::warn!("会话 {session_id} 性能数据解析失败：{e}");
+                        (on_event)(SessionEvent::MonitorError {
+                            session_id: session_id.clone(),
+                            message: e.to_string(),
+                        });
+                    }
+                },
+                Err(e) => {
+                    consecutive_failures = consecutive_failures.saturating_add(1);
+                    tracing::warn!("会话 {session_id} 性能监控采样失败：{e}");
+                    (on_event)(SessionEvent::MonitorError {
+                        session_id: session_id.clone(),
+                        message: e.to_string(),
+                    });
+                }
             }
         }
     });
@@ -643,19 +671,42 @@ async fn run_probe_exec(handle: &Arc<Mutex<Handle<RtermSshHandler>>>) -> RtermRe
         .map_err(|e| RtermError::Monitor(format!("执行性能探针失败：{e}")))?;
 
     let mut out = Vec::new();
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut stderr_buf = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let mut rejected = false;
     while Instant::now() < deadline {
-        match tokio::time::timeout(Duration::from_secs(3), channel.wait()).await {
+        match tokio::time::timeout(Duration::from_secs(4), channel.wait()).await {
             Ok(Some(ChannelMsg::Data { data })) => {
                 out.extend_from_slice(&data);
-                if out.len() > 128 * 1024 {
+                if out.len() > 256 * 1024 {
                     break;
                 }
+            }
+            Ok(Some(ChannelMsg::ExtendedData { data, .. })) => {
+                if stderr_buf.len() < 4096 {
+                    stderr_buf.extend_from_slice(&data);
+                }
+            }
+            Ok(Some(ChannelMsg::Failure)) => {
+                rejected = true;
+                break;
             }
             Ok(Some(ChannelMsg::Eof)) | Ok(Some(ChannelMsg::Close)) | Ok(None) => break,
             Err(_) => break,
             _ => {}
         }
+    }
+    let _ = channel.close().await;
+
+    if rejected {
+        return Err(RtermError::Monitor(
+            "远端 SSH 服务器拒绝执行 exec 监控通道".to_owned(),
+        ));
+    }
+    if out.is_empty() && !stderr_buf.is_empty() {
+        let err_text = String::from_utf8_lossy(&stderr_buf);
+        let snippet: String = err_text.trim().chars().take(200).collect();
+        return Err(RtermError::Monitor(format!("探针执行报错：{snippet}")));
     }
     Ok(String::from_utf8_lossy(&out).into_owned())
 }

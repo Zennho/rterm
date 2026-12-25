@@ -151,10 +151,23 @@ fn parse_probe_output_at(
     let kernel = uname.split_whitespace().nth(1).unwrap_or(uname).to_owned();
     let os_name = secs
         .get("OS")
-        .map(|s| s.trim())
+        .map(|s| {
+            let joined = s
+                .lines()
+                .map(|l| l.trim())
+                .filter(|l| !l.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            joined
+                .strip_prefix("PRETTY_NAME=")
+                .unwrap_or(&joined)
+                .trim()
+                .trim_matches('"')
+                .trim_matches('\'')
+                .to_owned()
+        })
         .filter(|s| !s.is_empty())
-        .unwrap_or("Unknown OS")
-        .to_owned();
+        .unwrap_or_else(|| "Unknown OS".to_owned());
 
     // Uptime
     let uptime_text = if degraded {
@@ -314,38 +327,89 @@ fn parse_probe_output_at(
         (0.0, 0.0, 0.0)
     };
 
-    // 磁盘挂载
+    // 磁盘挂载（兼容原始 `df -Pk`/`df -Pkl` 多列输出与精简 4 列格式，自动过滤虚拟文件系统并去重）
     let mut disks = Vec::new();
+    let mut seen_mounts = std::collections::HashSet::new();
     if let Some(df) = secs.get("DF") {
         for line in df.lines() {
-            let cols: Vec<&str> = line.split_whitespace().collect();
-            if cols.len() >= 4 {
-                let total_bytes = cols[1].parse::<u64>().unwrap_or(0).saturating_mul(1024);
-                let used_bytes = cols[2].parse::<u64>().unwrap_or(0).saturating_mul(1024);
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let cols: Vec<&str> = trimmed.split_whitespace().collect();
+            if cols.len() >= 6 {
+                let fs = cols[0];
+                if fs == "Filesystem" || is_virtual_fs(fs) {
+                    continue;
+                }
+                let Ok(total_kb) = cols[1].parse::<u64>() else {
+                    continue;
+                };
+                let Ok(used_kb) = cols[2].parse::<u64>() else {
+                    continue;
+                };
+                let used_pct = cols[4].trim_end_matches('%').parse::<f32>().unwrap_or(0.0);
+                let mount = cols[5..].join(" ");
+                if seen_mounts.insert(mount.clone()) {
+                    disks.push(DiskMetric {
+                        mount,
+                        total_bytes: total_kb.saturating_mul(1024),
+                        used_bytes: used_kb.saturating_mul(1024),
+                        used_pct,
+                        iops: total_iops,
+                    });
+                }
+            } else if cols.len() >= 4
+                && let (Ok(total_kb), Ok(used_kb)) =
+                    (cols[1].parse::<u64>(), cols[2].parse::<u64>())
+            {
                 let used_pct = cols[3].trim_end_matches('%').parse::<f32>().unwrap_or(0.0);
-                disks.push(DiskMetric {
-                    mount: cols[0].to_owned(),
-                    total_bytes,
-                    used_bytes,
-                    used_pct,
-                    iops: total_iops,
-                });
+                let mount = cols[0].to_owned();
+                if seen_mounts.insert(mount.clone()) {
+                    disks.push(DiskMetric {
+                        mount,
+                        total_bytes: total_kb.saturating_mul(1024),
+                        used_bytes: used_kb.saturating_mul(1024),
+                        used_pct,
+                        iops: total_iops,
+                    });
+                }
+            }
+            if disks.len() >= 6 {
+                break;
             }
         }
     }
 
-    // Top 进程
+    // Top 进程（跳过表头，同时兼容 GNU/BSD 5 列与 BusyBox 3 列）
     let mut processes = Vec::new();
     if let Some(ps) = secs.get("PS") {
         for line in ps.lines() {
             let cols: Vec<&str> = line.split_whitespace().collect();
-            if cols.len() >= 5 {
+            if cols.len() < 3 {
+                continue;
+            }
+            let Ok(pid) = cols[0].parse::<u32>() else {
+                continue;
+            };
+            if cols.len() >= 5
+                && let (Ok(cpu_pct), Ok(mem_pct)) =
+                    (cols[2].parse::<f32>(), cols[3].parse::<f32>())
+            {
                 processes.push(ProcessMetric {
-                    pid: cols[0].parse().unwrap_or(0),
+                    pid,
                     user: cols[1].to_owned(),
-                    cpu_pct: cols[2].parse().unwrap_or(0.0),
-                    mem_pct: cols[3].parse().unwrap_or(0.0),
+                    cpu_pct,
+                    mem_pct,
                     command: cols[4..].join(" "),
+                });
+            } else {
+                processes.push(ProcessMetric {
+                    pid,
+                    user: cols[1].to_owned(),
+                    cpu_pct: 0.0,
+                    mem_pct: 0.0,
+                    command: cols[2..].join(" "),
                 });
             }
         }
@@ -388,4 +452,38 @@ fn parse_probe_output_at(
     };
 
     Ok((snapshot, counters))
+}
+
+/// 判断是否为应从磁盘挂载视图过滤的虚拟/伪文件系统名称。
+fn is_virtual_fs(fs: &str) -> bool {
+    let lower = fs.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "tmpfs"
+            | "devtmpfs"
+            | "overlay"
+            | "squashfs"
+            | "udev"
+            | "efivarfs"
+            | "shm"
+            | "cgmfs"
+            | "run"
+            | "devfs"
+            | "map"
+            | "nsfs"
+            | "proc"
+            | "sysfs"
+            | "cgroup"
+            | "cgroup2"
+            | "fusectl"
+            | "tracefs"
+            | "debugfs"
+            | "configfs"
+            | "mqueue"
+            | "hugetlbfs"
+            | "pstore"
+            | "bpf"
+            | "securityfs"
+            | "autofs"
+    )
 }
