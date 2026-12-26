@@ -9,6 +9,11 @@ import {
   getSettings,
   isTauriRuntime,
   listHosts,
+  localClose,
+  localListShells,
+  localOpen,
+  localResize,
+  localWrite,
   monitorGetHistory,
   openSplitPty,
   serialConnect,
@@ -20,12 +25,15 @@ import {
   serialSetSignals,
   serialWrite,
   subscribeEvents,
+  subscribeWindowDragDrop,
   terminalResize,
   terminalWrite
 } from './api/tauri';
 import type {
   AppSettings,
   HostConfig,
+  LocalSessionInfo,
+  LocalShellInfo,
   SerialLineEnding,
   SerialProfile,
   SerialSessionInfo,
@@ -49,6 +57,8 @@ interface SshSessionTab {
   info: SessionInfo;
   mainTerm: ManagedTerminal;
   splitTerm: ManagedTerminal | null;
+  focusedPane: 'main' | 'split';
+  cwd: string;
 }
 
 interface SerialSessionTab {
@@ -64,7 +74,15 @@ interface SerialSessionTab {
   sendDraft: string;
 }
 
-type ActiveSessionTab = SshSessionTab | SerialSessionTab;
+interface LocalSessionTab {
+  kind: 'local';
+  info: LocalSessionInfo;
+  mainTerm: ManagedTerminal;
+  connected: boolean;
+  cwd: string;
+}
+
+type ActiveSessionTab = SshSessionTab | SerialSessionTab | LocalSessionTab;
 
 const AUTH_SHORT: Record<string, string> = {
   password: '密码',
@@ -195,6 +213,7 @@ function serialInfoToProfile(info: SerialSessionInfo): SerialProfile {
 class RtermApp {
   private hosts: HostConfig[] = [];
   private serialProfiles: SerialProfile[] = [];
+  private localShells: LocalShellInfo[] = [];
   private settings: AppSettings = {
     theme: 'dark',
     terminalFontSize: 13,
@@ -291,7 +310,7 @@ class RtermApp {
   }
 
   private async bootstrap(): Promise<void> {
-    const [settings, hosts, serialProfiles, env] = await Promise.all([
+    const [settings, hosts, serialProfiles, localShells, env] = await Promise.all([
       getSettings().catch((e) => {
         showToast(`读取设置失败：${String(e)}`);
         return this.settings;
@@ -304,18 +323,21 @@ class RtermApp {
         showToast(`读取串口配置失败：${String(e)}`);
         return [] as SerialProfile[];
       }),
+      localListShells().catch(() => [] as LocalShellInfo[]),
       getRuntimeEnv().catch(() => ({
         os: 'unknown',
         arch: 'unknown',
         agentAvailable: false,
         agentSummary: '探测失败',
         x11Probes: [],
-        serialPortCount: 0
+        serialPortCount: 0,
+        defaultShell: null
       }))
     ]);
     this.settings = settings;
     this.hosts = hosts;
     this.serialProfiles = serialProfiles;
+    this.localShells = localShells;
     this.applySettingsVisuals();
 
     const agentDot = document.getElementById('env-agent-dot');
@@ -330,10 +352,19 @@ class RtermApp {
       x11Val.className = `env-val ${x11Ok ? '' : 'warn'}`;
     }
 
+    const localVal = document.getElementById('env-local-val');
+    if (localVal) {
+      const defName = env.defaultShell ?? this.localShells[0]?.name;
+      localVal.textContent = defName ? `${defName} · 启动` : '点击启动';
+    }
+
     this.updateSerialEnvBadge(env.serialPortCount);
 
     await subscribeEvents((evt) => this.handleBackendEvent(evt)).catch((e) => {
       showToast(`订阅事件流失败：${String(e)}`);
+    });
+    await subscribeWindowDragDrop((payload) => this.sftp.handleWindowDragDrop(payload)).catch(() => {
+      // 浏览器预览或权限受限时忽略原生拖拽监听
     });
     this.renderHosts();
     this.renderTabs();
@@ -493,6 +524,14 @@ class RtermApp {
           this.renderTerminals();
           this.updateStatusbar();
         }
+      } else if (tab.kind === 'local') {
+        tab.connected = false;
+        tab.mainTerm.term.writeln(`\r\n\x1b[33m[${evt.reason}]\x1b[0m`);
+        this.renderTabs();
+        if (this.activeSessionId === evt.sessionId) {
+          this.renderTerminals();
+          this.updateStatusbar();
+        }
       } else {
         tab.mainTerm.term.writeln(`\r\n\x1b[33m[连接已断开] ${evt.reason}\x1b[0m`);
       }
@@ -506,11 +545,11 @@ class RtermApp {
 
   /** 根据当前激活会话类型切换 SFTP 与性能监控面板可见性 */
   private syncWorkspaceChromeForTab(tab: ActiveSessionTab | null): void {
-    const isSerial = tab?.kind === 'serial';
-    this.sftp.setVisible(!isSerial && this.sftpOpen);
-    this.monitor.setVisible(!isSerial && this.monitorOpen);
-    document.getElementById('btn-toggle-sftp')?.classList.toggle('active', !isSerial && this.sftpOpen);
-    document.getElementById('btn-toggle-monitor')?.classList.toggle('active', !isSerial && this.monitorOpen);
+    const hideAuxPanels = tab?.kind === 'serial' || tab?.kind === 'local';
+    this.sftp.setVisible(!hideAuxPanels && this.sftpOpen);
+    this.monitor.setVisible(!hideAuxPanels && this.monitorOpen);
+    document.getElementById('btn-toggle-sftp')?.classList.toggle('active', !hideAuxPanels && this.sftpOpen);
+    document.getElementById('btn-toggle-monitor')?.classList.toggle('active', !hideAuxPanels && this.monitorOpen);
     document.getElementById('btn-toggle-split')?.classList.toggle('active', tab?.kind === 'ssh' && !!tab.splitTerm);
   }
 
@@ -518,11 +557,11 @@ class RtermApp {
     const tab = sessionId ? (this.sessions.get(sessionId) ?? null) : null;
     this.syncWorkspaceChromeForTab(tab);
 
-    if (!tab || tab.kind === 'serial') {
+    if (!tab || tab.kind === 'serial' || tab.kind === 'local') {
       this.monitor.setSessionData(null, []);
       if (!tab) this.setStatusbarRtt(null);
       await this.sftp.setSession(null);
-      if (tab?.kind === 'serial') {
+      if (tab && (tab.kind === 'serial' || tab.kind === 'local')) {
         window.requestAnimationFrame(() => tab.mainTerm.refit());
       }
       return;
@@ -531,7 +570,7 @@ class RtermApp {
     const hist = await monitorGetHistory(tab.info.sessionId).catch(() => []);
     this.monitor.setSessionData(tab.info.sessionId, hist, mergeExisting);
     this.setStatusbarRtt(hist.length > 0 ? hist[hist.length - 1].rttMs : null);
-    await this.sftp.setSession(tab.info.sessionId, tab.info.remoteRoot ?? '.');
+    await this.sftp.setSession(tab.info.sessionId, tab.cwd || tab.info.remoteRoot || '.');
     window.requestAnimationFrame(() => {
       tab.mainTerm.refit();
       tab.splitTerm?.refit();
@@ -771,10 +810,30 @@ class RtermApp {
       const mainTerm = createManagedTerminal({
         fontSize: this.settings.terminalFontSize,
         onData: (data) => void terminalWrite(info.sessionId, 'main', data),
-        onResize: (cols, rows) => void terminalResize(info.sessionId, 'main', cols, rows)
+        onResize: (cols, rows) => void terminalResize(info.sessionId, 'main', cols, rows),
+        onFocus: () => {
+          const t = this.sessions.get(info.sessionId);
+          if (t?.kind === 'ssh') t.focusedPane = 'main';
+        },
+        onCwdChange: (cwd) => {
+          const t = this.sessions.get(info.sessionId);
+          if (t?.kind !== 'ssh' || t.cwd === cwd) return;
+          t.cwd = cwd;
+          if (this.activeSessionId === info.sessionId) {
+            this.updateSshCwdPill(cwd);
+            this.sftp.followRemoteCwd(info.sessionId, cwd);
+          }
+        }
       });
 
-      this.sessions.set(info.sessionId, { kind: 'ssh', info, mainTerm, splitTerm: null });
+      this.sessions.set(info.sessionId, {
+        kind: 'ssh',
+        info,
+        mainTerm,
+        splitTerm: null,
+        focusedPane: 'main',
+        cwd: info.remoteRoot || ''
+      });
       this.activeSessionId = info.sessionId;
       this.monitor.setSessionData(info.sessionId, []);
       this.setStatusbarRtt(null);
@@ -944,6 +1003,117 @@ class RtermApp {
     }
   }
 
+  private updateSshCwdPill(cwd: string): void {
+    const pill = document.getElementById('ssh-cwd-pill');
+    if (pill) {
+      pill.textContent = cwd;
+      pill.title = `当前目录：${cwd}（点击同步 SFTP 远端面板）`;
+      pill.style.display = cwd ? 'inline-flex' : 'none';
+    }
+  }
+
+  private async openLocalTerminal(shellPath?: string | null, cwd?: string | null): Promise<void> {
+    if (!isTauriRuntime()) {
+      showToast('当前为浏览器预览模式，请通过 Tauri 原生窗口打开本地终端');
+      return;
+    }
+
+    let tabRef: LocalSessionTab | null = null;
+    const earlyChunks: Uint8Array[] = [];
+    const onFrame = (_paneId: string, bytes: Uint8Array) => {
+      if (!tabRef) {
+        earlyChunks.push(bytes.slice());
+        return;
+      }
+      tabRef.mainTerm.term.write(bytes);
+    };
+
+    try {
+      const info = await localOpen(shellPath ?? null, cwd ?? null, 100, 30, onFrame);
+      const mainTerm = createManagedTerminal({
+        fontSize: this.settings.terminalFontSize,
+        onData: (bytes) => {
+          if (!tabRef || !tabRef.connected) return;
+          void localWrite(tabRef.info.sessionId, bytes).catch((e) => {
+            showToast(`本地终端写入失败：${String(e)}`);
+          });
+        },
+        onResize: (cols, rows) => {
+          if (!tabRef || !tabRef.connected) return;
+          void localResize(tabRef.info.sessionId, cols, rows);
+        },
+        onCwdChange: (nextCwd) => {
+          if (!tabRef || tabRef.cwd === nextCwd) return;
+          tabRef.cwd = nextCwd;
+          if (this.activeSessionId === tabRef.info.sessionId) {
+            const cwdEl = document.getElementById('local-cwd-pill');
+            if (cwdEl) {
+              cwdEl.textContent = nextCwd;
+              cwdEl.title = `当前目录：${nextCwd}（点击同步 SFTP 本地目录）`;
+            }
+            this.updateStatusbar();
+          }
+        }
+      });
+
+      const tab: LocalSessionTab = {
+        kind: 'local',
+        info,
+        mainTerm,
+        connected: true,
+        cwd: info.cwd
+      };
+      tabRef = tab;
+
+      this.sessions.set(info.sessionId, tab);
+      this.activeSessionId = info.sessionId;
+      this.setView('workspace');
+      this.renderTabs();
+      this.renderTerminals();
+      this.updateStatusbar();
+
+      for (const chunk of earlyChunks) {
+        mainTerm.term.write(chunk);
+      }
+      mainTerm.term.focus();
+
+      await this.syncActiveSessionPanels(info.sessionId);
+    } catch (e) {
+      showToast(`打开本地终端失败：${String(e)}`);
+    }
+  }
+
+  private async restartLocalTerminal(tab: LocalSessionTab): Promise<void> {
+    if (!isTauriRuntime()) return;
+    const oldSid = tab.info.sessionId;
+    try {
+      const info = await localOpen(
+        tab.info.shellPath,
+        tab.cwd || tab.info.cwd,
+        tab.mainTerm.term.cols || 100,
+        tab.mainTerm.term.rows || 30,
+        (_paneId, bytes) => {
+          tab.mainTerm.term.write(bytes);
+        }
+      );
+      this.sessions.delete(oldSid);
+      tab.info = info;
+      tab.connected = true;
+      tab.cwd = info.cwd;
+      this.sessions.set(info.sessionId, tab);
+      if (this.activeSessionId === oldSid) {
+        this.activeSessionId = info.sessionId;
+      }
+      tab.mainTerm.term.writeln(`\r\n\x1b[32m[已重新启动 ${info.shellName}]\x1b[0m`);
+      this.renderTabs();
+      this.renderTerminals();
+      this.updateStatusbar();
+      tab.mainTerm.term.focus();
+    } catch (e) {
+      showToast(`重启本地终端失败：${String(e)}`);
+    }
+  }
+
   private renderTabs(): void {
     const strip = document.getElementById('tabs-strip');
     if (!strip) return;
@@ -955,18 +1125,28 @@ class RtermApp {
     strip.innerHTML = Array.from(this.sessions.values())
       .map((t) => {
         const sid = t.info.sessionId;
-        const title = t.kind === 'ssh' ? t.info.hostName : `${t.info.name} (${t.info.baudRate})`;
+        const title =
+          t.kind === 'ssh'
+            ? t.info.hostName
+            : t.kind === 'serial'
+            ? `${t.info.name} (${t.info.baudRate})`
+            : `本地 · ${t.info.shellName}`;
         const dotCls =
           t.kind === 'serial'
             ? t.connected
               ? 'serial-active'
               : ''
+            : t.kind === 'local'
+            ? t.connected
+              ? 'local-active'
+              : ''
             : t.info.x11Enabled
             ? 'x11-active'
             : '';
+        const disconnected = (t.kind === 'serial' || t.kind === 'local') && !t.connected;
         return `
           <div class="session-tab ${sid === this.activeSessionId ? 'active' : ''}" data-sid="${esc(sid)}">
-            <span class="tab-dot ${dotCls}" ${t.kind === 'serial' && !t.connected ? 'style="background:var(--color-muted)"' : ''}></span>
+            <span class="tab-dot ${dotCls}" ${disconnected ? 'style="background:var(--color-muted)"' : ''}></span>
             <span class="tab-title">${esc(title)}</span>
             <button class="tab-close" data-close-sid="${esc(sid)}" title="断开并关闭">×</button>
           </div>`;
@@ -997,6 +1177,8 @@ class RtermApp {
           if (isTauriRuntime()) {
             if (tab.kind === 'serial') {
               if (tab.connected) void serialDisconnect(sid);
+            } else if (tab.kind === 'local') {
+              if (tab.connected) void localClose(sid);
             } else {
               void disconnectSession(sid);
             }
@@ -1043,6 +1225,7 @@ class RtermApp {
         <button class="term-cmd-chip" id="ser-btn-eol" title="循环切换发送行尾 (CR/LF/CRLF)">${EOL_LABEL[tab.info.lineEnding]}</button>
         <button class="term-cmd-chip ${tab.info.hexDisplay ? 'active' : ''}" id="ser-btn-hex" title="切换十六进制接收显示">HEX</button>
         <button class="term-cmd-chip ${tab.sendBarOpen ? 'active' : ''}" id="ser-btn-sendbar" title="展开/收起底部快捷发送栏">发送栏</button>
+        <button class="term-cmd-chip" id="ser-btn-search" title="搜索输出 (⌘F)">搜索</button>
         <button class="term-cmd-chip" id="ser-btn-clear" title="清空终端显示">清屏</button>
         <button class="term-cmd-chip" id="ser-btn-conn" title="${tab.connected ? '断开串口' : '重新连接串口'}">${tab.connected ? '断开' : '重连'}</button>
       </div>`;
@@ -1190,6 +1373,10 @@ class RtermApp {
       this.renderTerminals();
     });
 
+    head.querySelector('#ser-btn-search')?.addEventListener('click', () => {
+      tab.mainTerm.openSearch();
+    });
+
     head.querySelector('#ser-btn-clear')?.addEventListener('click', () => {
       tab.mainTerm.term.clear();
     });
@@ -1213,6 +1400,64 @@ class RtermApp {
     });
   }
 
+  private renderLocalPane(split: HTMLElement, tab: LocalSessionTab): void {
+    split.classList.remove('is-split');
+    const pane = document.createElement('div');
+    pane.className = 'term-pane';
+
+    const shellOptions =
+      this.localShells.length > 0
+        ? this.localShells
+        : [{ id: tab.info.shellPath, name: tab.info.shellName, path: tab.info.shellPath, isDefault: true }];
+
+    const head = document.createElement('div');
+    head.className = 'term-header';
+    head.innerHTML = `
+      <div class="term-header-left">
+        <span class="status-dot ${tab.connected ? 'local' : 'offline'}"></span>
+        <span class="term-host-pill">本地 · ${esc(tab.info.shellName)}</span>
+        <span class="term-meta">${esc(tab.info.shellPath)}</span>
+        <button class="term-cwd-pill" id="local-cwd-pill" title="当前目录：${esc(tab.cwd)}（点击同步 SFTP 本地目录）">${esc(tab.cwd)}</button>
+      </div>
+      <div class="term-header-right">
+        <select class="term-baud-select" id="local-shell-new-sel" title="使用指定 Shell 新建标签">
+          <option value="">新建 Shell…</option>
+          ${shellOptions.map((s) => `<option value="${esc(s.path)}">${esc(s.name)}</option>`).join('')}
+        </select>
+        <button class="term-cmd-chip" id="local-btn-search" title="搜索输出 (⌘F)">搜索</button>
+        <button class="term-cmd-chip" id="local-btn-clear" title="清空终端显示">清屏</button>
+        ${tab.connected ? '' : `<button class="term-cmd-chip" id="local-btn-restart" title="重新启动 Shell">重启</button>`}
+      </div>`;
+
+    const body = document.createElement('div');
+    body.className = 'term-body';
+    pane.appendChild(head);
+    pane.appendChild(body);
+    split.appendChild(pane);
+    tab.mainTerm.mount(body);
+    window.requestAnimationFrame(() => tab.mainTerm.refit());
+
+    head.querySelector('#local-cwd-pill')?.addEventListener('click', () => {
+      void this.sftp.navigateLocal(tab.cwd);
+      showToast(`已同步 SFTP 本地目录：${tab.cwd}`);
+    });
+    head.querySelector<HTMLSelectElement>('#local-shell-new-sel')?.addEventListener('change', (e) => {
+      const sel = e.target as HTMLSelectElement;
+      const chosen = sel.value;
+      sel.value = '';
+      if (chosen) void this.openLocalTerminal(chosen, tab.cwd);
+    });
+    head.querySelector('#local-btn-search')?.addEventListener('click', () => {
+      tab.mainTerm.openSearch();
+    });
+    head.querySelector('#local-btn-clear')?.addEventListener('click', () => {
+      tab.mainTerm.term.clear();
+    });
+    head.querySelector('#local-btn-restart')?.addEventListener('click', () => {
+      void this.restartLocalTerminal(tab);
+    });
+  }
+
   private renderTerminals(): void {
     const split = document.getElementById('terminal-split');
     if (!split) return;
@@ -1225,15 +1470,17 @@ class RtermApp {
         <div class="empty-state">
           <div class="brand-glyph" style="width:42px;height:42px;font-size:18px;border-radius:10px">&gt;_</div>
           <div class="empty-state-title">欢迎使用 rterm</div>
-          <div class="empty-state-desc">纯 Rust 异步内核（russh 0.67 + russh-sftp 4.0 + serialport），原生整合 6 类 SSH 认证回退链、安全 X11 转发代理、BLAKE3 断点续传 SFTP、实时性能监控与跨平台串口终端。</div>
+          <div class="empty-state-desc">纯 Rust 异步内核（russh 0.67 + russh-sftp 4.0 + serialport + portable-pty），原生整合 6 类 SSH 认证回退链、安全 X11 转发代理、BLAKE3 断点续传 SFTP、实时性能监控、跨平台串口与本地终端。</div>
           <div style="display:flex;gap:8px;margin-top:4px;flex-wrap:wrap;justify-content:center">
             <button class="btn primary" id="empty-new-host">+ 新建 SSH 主机连接</button>
+            <button class="btn" id="empty-new-local">+ 打开本地终端</button>
             <button class="btn" id="empty-new-serial">+ 打开串口终端</button>
             <button class="btn" id="empty-open-vault">打开密钥库 (Vault)</button>
           </div>
-          ${!isTauriRuntime() ? '<div class="badge warn" style="margin-top:6px">浏览器预览模式：请在 Tauri 桌面应用中执行真实 SSH / 串口连接</div>' : ''}
+          ${!isTauriRuntime() ? '<div class="badge warn" style="margin-top:6px">浏览器预览模式：请在 Tauri 桌面应用中执行真实 SSH / 本地 / 串口连接</div>' : ''}
         </div>`;
       split.querySelector('#empty-new-host')?.addEventListener('click', () => this.hostModal.open(null, this.hosts));
+      split.querySelector('#empty-new-local')?.addEventListener('click', () => void this.openLocalTerminal());
       split.querySelector('#empty-new-serial')?.addEventListener('click', () => this.serialModal.open(null));
       split.querySelector('#empty-open-vault')?.addEventListener('click', () => this.setView('vault'));
       return;
@@ -1244,8 +1491,13 @@ class RtermApp {
       return;
     }
 
+    if (tab.kind === 'local') {
+      this.renderLocalPane(split, tab);
+      return;
+    }
+
     split.classList.toggle('is-split', !!tab.splitTerm);
-    const makePane = (label: string, closable: boolean) => {
+    const makePane = (label: string, closable: boolean, isSplit: boolean) => {
       const pane = document.createElement('div');
       pane.className = 'term-pane';
       const head = document.createElement('div');
@@ -1255,25 +1507,36 @@ class RtermApp {
           <span class="status-dot online"></span>
           <span class="term-host-pill">${esc(tab.info.username)}@${esc(tab.info.hostName)}</span>
           <span class="term-meta">${esc(label)} · ${esc(tab.info.authUsed)}${tab.info.x11Display ? ` · DISPLAY=${esc(tab.info.x11Display)}` : ''}</span>
+          ${!isSplit ? `<button class="term-cwd-pill" id="ssh-cwd-pill" style="${tab.cwd ? 'display:inline-flex' : 'display:none'}" title="当前目录：${esc(tab.cwd)}（点击同步 SFTP 远端面板）">${esc(tab.cwd)}</button>` : ''}
         </div>
         <div class="term-header-right">
+          <button class="term-cmd-chip" data-pane-search="${isSplit ? 'split' : 'main'}" title="搜索输出 (⌘F)">搜索</button>
           ${closable ? `<button class="tab-close" id="btn-close-split-pane" style="color:#a9b6ca">×</button>` : ''}
         </div>`;
       const body = document.createElement('div');
       body.className = 'term-body';
       pane.appendChild(head);
       pane.appendChild(body);
+      head.querySelector('[data-pane-search]')?.addEventListener('click', () => {
+        if (isSplit) tab.splitTerm?.openSearch();
+        else tab.mainTerm.openSearch();
+      });
+      if (!isSplit) {
+        head.querySelector('#ssh-cwd-pill')?.addEventListener('click', () => {
+          if (tab.cwd) void this.sftp.navigateRemote(tab.cwd);
+        });
+      }
       if (closable) {
         head.querySelector('#btn-close-split-pane')?.addEventListener('click', () => void this.toggleSplit());
       }
       return { pane, body };
     };
 
-    const mainPane = makePane('PTY-1', false);
+    const mainPane = makePane('PTY-1', false, false);
     split.appendChild(mainPane.pane);
     tab.mainTerm.mount(mainPane.body);
     if (tab.splitTerm) {
-      const splitPane = makePane('PTY-2', true);
+      const splitPane = makePane('PTY-2', true, true);
       split.appendChild(splitPane.pane);
       tab.splitTerm.mount(splitPane.body);
     }
@@ -1285,19 +1548,28 @@ class RtermApp {
       showToast('请先连接一个 SSH 会话后再分屏');
       return;
     }
-    if (tab.kind === 'serial') {
-      showToast('串口终端不支持多通道分屏，仅 SSH 会话支持');
+    if (tab.kind !== 'ssh') {
+      showToast('当前会话不支持多通道分屏，仅 SSH 会话支持');
       return;
     }
     if (tab.splitTerm) {
       tab.splitTerm.dispose();
       tab.splitTerm = null;
+      tab.focusedPane = 'main';
       await closeSplitPty(tab.info.sessionId, 'split');
     } else {
       const splitTerm = createManagedTerminal({
         fontSize: this.settings.terminalFontSize,
         onData: (data) => void terminalWrite(tab.info.sessionId, 'split', data),
-        onResize: (cols, rows) => void terminalResize(tab.info.sessionId, 'split', cols, rows)
+        onResize: (cols, rows) => void terminalResize(tab.info.sessionId, 'split', cols, rows),
+        onFocus: () => {
+          tab.focusedPane = 'split';
+        },
+        onCwdChange: (cwd) => {
+          if (this.activeSessionId === tab.info.sessionId) {
+            this.sftp.followRemoteCwd(tab.info.sessionId, cwd);
+          }
+        }
       });
       await openSplitPty(tab.info.sessionId, 'split', 80, 24, (paneId, bytes) => {
         if (paneId === 'split') splitTerm.term.write(bytes);
@@ -1343,6 +1615,19 @@ class RtermApp {
       return;
     }
 
+    if (tab.kind === 'local') {
+      if (algo) algo.textContent = `local · ${tab.info.shellName}`;
+      if (auth) auth.textContent = tab.connected ? '本地 PTY 运行中' : 'Shell 已退出';
+      if (x11) {
+        x11.textContent = tab.cwd || '~';
+        x11.classList.remove('x11-on');
+      }
+      if (sftp) sftp.textContent = '⌘F 搜索';
+      if (rtt) rtt.textContent = 'LOCAL';
+      if (eol) eol.textContent = 'UTF-8 · LF';
+      return;
+    }
+
     if (algo) algo.textContent = `russh · ${tab.info.kexAlgorithm || 'kex'} · ${tab.info.cipherAlgorithm || 'cipher'}`;
     if (auth) auth.textContent = tab.info.authUsed;
     if (x11) {
@@ -1368,6 +1653,12 @@ class RtermApp {
     if (!list) return;
     const q = query.trim().toLowerCase();
     const actions: { label: string; tag: string; run: () => void }[] = [
+      { label: '打开本地终端（默认 Shell）', tag: '本地', run: () => void this.openLocalTerminal() },
+      ...this.localShells.map((s) => ({
+        label: `本地终端 · ${s.name}`,
+        tag: s.path,
+        run: () => void this.openLocalTerminal(s.path)
+      })),
       ...this.hosts.map((h) => ({ label: `连接主机 · ${h.name}`, tag: h.host, run: () => void this.connectToHost(h) })),
       ...this.serialProfiles.map((p) => ({
         label: `打开串口 · ${p.name}`,
@@ -1409,9 +1700,11 @@ class RtermApp {
       btn.addEventListener('click', () => this.setView(btn.dataset.view as 'workspace' | 'vault' | 'tunnels' | 'settings'));
     });
     document.getElementById('btn-new-host')?.addEventListener('click', () => this.hostModal.open(null, this.hosts));
+    document.getElementById('btn-new-local')?.addEventListener('click', () => void this.openLocalTerminal());
     document.getElementById('btn-new-serial')?.addEventListener('click', () => this.serialModal.open(null));
     document.getElementById('btn-sidebar-add')?.addEventListener('click', () => this.hostModal.open(null, this.hosts));
     document.getElementById('btn-sidebar-add-serial')?.addEventListener('click', () => this.serialModal.open(null));
+    document.getElementById('env-local-row')?.addEventListener('click', () => void this.openLocalTerminal());
     document.getElementById('env-serial-row')?.addEventListener('click', () => {
       void this.refreshSerialEnvCount();
       this.serialModal.open(null);
@@ -1433,8 +1726,8 @@ class RtermApp {
     document.getElementById('btn-toggle-split')?.addEventListener('click', () => void this.toggleSplit());
     document.getElementById('btn-toggle-sftp')?.addEventListener('click', () => {
       const active = this.activeSessionId ? this.sessions.get(this.activeSessionId) : null;
-      if (active?.kind === 'serial') {
-        showToast('串口会话不提供 SFTP 面板，仅 SSH 会话支持');
+      if (active?.kind === 'serial' || active?.kind === 'local') {
+        showToast('当前会话不提供 SFTP 面板，仅 SSH 会话支持');
         return;
       }
       this.sftpOpen = !this.sftpOpen;
@@ -1454,8 +1747,8 @@ class RtermApp {
     });
     document.getElementById('btn-toggle-monitor')?.addEventListener('click', () => {
       const active = this.activeSessionId ? this.sessions.get(this.activeSessionId) : null;
-      if (active?.kind === 'serial') {
-        showToast('串口会话不提供性能监控面板，仅 SSH 会话支持');
+      if (active?.kind === 'serial' || active?.kind === 'local') {
+        showToast('当前会话不提供性能监控面板，仅 SSH 会话支持');
         return;
       }
       this.monitorOpen = !this.monitorOpen;
@@ -1493,6 +1786,19 @@ class RtermApp {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         this.openCmdK();
+      } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'f') {
+        const active = this.activeSessionId ? this.sessions.get(this.activeSessionId) : null;
+        if (active && document.getElementById('view-workspace')?.classList.contains('active')) {
+          e.preventDefault();
+          const targetTerm =
+            active.kind === 'ssh' && active.focusedPane === 'split' && active.splitTerm
+              ? active.splitTerm
+              : active.mainTerm;
+          targetTerm.openSearch();
+        }
+      } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 't' && !e.shiftKey) {
+        e.preventDefault();
+        void this.openLocalTerminal();
       } else if (e.key === 'Escape') {
         document.getElementById('modal-cmdk')?.classList.remove('open');
         document.getElementById('modal-update')?.classList.remove('open');

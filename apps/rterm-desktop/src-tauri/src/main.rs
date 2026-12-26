@@ -43,6 +43,9 @@ fn main() {
             commands::sftp_remove,
             commands::sftp_upload,
             commands::sftp_download,
+            commands::sftp_upload_dir,
+            commands::sftp_download_dir,
+            commands::sftp_upload_local_paths,
             commands::sftp_list_transfers,
             commands::sftp_cancel_transfer,
             commands::sftp_toggle_pause_transfer,
@@ -72,6 +75,11 @@ fn main() {
             commands::serial_set_signals,
             commands::serial_send_break,
             commands::serial_set_baud_rate,
+            commands::local_list_shells,
+            commands::local_open,
+            commands::local_close,
+            commands::local_write,
+            commands::local_resize,
             commands::get_runtime_env,
         ])
         .run(tauri::generate_context!())

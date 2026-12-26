@@ -2,7 +2,7 @@ pub mod client;
 pub mod transfer;
 
 pub use client::{SftpClient, format_mode, list_local_dir};
-pub use transfer::TransferManager;
+pub use transfer::{TransferManager, collect_local_tree, join_remote_path};
 
 #[cfg(test)]
 mod tests {
@@ -25,5 +25,37 @@ mod tests {
         assert!(entries[0].is_dir);
         assert_eq!(entries[0].name, "z_dir");
         assert_eq!(entries[1].name, "a_file.txt");
+    }
+
+    #[test]
+    fn collect_local_tree_maps_nested_dirs_and_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("sub").join("deep");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(dir.path().join("root.txt"), b"1").unwrap();
+        std::fs::write(sub.join("leaf.bin"), b"23").unwrap();
+
+        #[cfg(unix)]
+        {
+            let _ = std::os::unix::fs::symlink(dir.path().join("root.txt"), dir.path().join("link.txt"));
+        }
+
+        let (dirs, files, skipped) = collect_local_tree(dir.path(), "/remote/app").unwrap();
+        assert!(dirs.contains(&"/remote/app".to_owned()));
+        assert!(dirs.contains(&"/remote/app/sub".to_owned()));
+        assert!(dirs.contains(&"/remote/app/sub/deep".to_owned()));
+        assert_eq!(files.len(), 2);
+        let remote_files: Vec<&str> = files.iter().map(|(_, r)| r.as_str()).collect();
+        assert!(remote_files.contains(&"/remote/app/root.txt"));
+        assert!(remote_files.contains(&"/remote/app/sub/deep/leaf.bin"));
+        #[cfg(unix)]
+        assert_eq!(skipped, 1);
+    }
+
+    #[test]
+    fn join_remote_path_handles_slashes() {
+        assert_eq!(join_remote_path("/tmp/", "a.txt"), "/tmp/a.txt");
+        assert_eq!(join_remote_path("/tmp", "/a.txt"), "/tmp/a.txt");
+        assert_eq!(join_remote_path("/", "a.txt"), "/a.txt");
     }
 }

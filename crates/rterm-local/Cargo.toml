@@ -1,0 +1,13 @@
+[package]
+name = "rterm-local"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "rterm 跨平台本地终端 PTY 核心（Shell 发现、ConPTY/POSIX PTY 管理与微批读取）"
+
+[dependencies]
+rterm-core.workspace = true
+portable-pty.workspace = true
+dirs.workspace = true
+tokio.workspace = true
+uuid.workspace = true

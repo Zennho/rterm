@@ -36,7 +36,7 @@ const CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000;
 export class UpdateManager {
   private state: UpdateState = {
     status: 'idle',
-    currentVersion: '0.1.4',
+    currentVersion: '0.1.5',
     latestVersion: null,
     notes: '',
     pubDate: null,
@@ -73,14 +73,14 @@ export class UpdateManager {
   /** 初始化当前应用真实版本号 */
   public async init(): Promise<void> {
     if (!isTauriRuntime()) {
-      this.emit({ currentVersion: '0.1.4' });
+      this.emit({ currentVersion: '0.1.5' });
       return;
     }
     try {
       const version = await getVersion();
       this.emit({ currentVersion: version });
     } catch {
-      this.emit({ currentVersion: '0.1.4' });
+      this.emit({ currentVersion: '0.1.5' });
     }
   }
 

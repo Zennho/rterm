@@ -37,6 +37,9 @@ pub enum RtermError {
     #[error("串口错误：{0}")]
     Serial(String),
 
+    #[error("本地终端错误：{0}")]
+    LocalPty(String),
+
     #[error("操作已取消")]
     Cancelled,
 

@@ -259,6 +259,28 @@ export interface SerialSessionInfo {
   hexDisplay: boolean;
 }
 
+export interface DirTransferSummary {
+  queuedFiles: number;
+  createdDirs: number;
+  skipped: number;
+}
+
+export interface LocalShellInfo {
+  id: string;
+  name: string;
+  path: string;
+  isDefault: boolean;
+}
+
+export interface LocalSessionInfo {
+  sessionId: string;
+  shellName: string;
+  shellPath: string;
+  cwd: string;
+  cols: number;
+  rows: number;
+}
+
 export interface RuntimeEnvInfo {
   os: string;
   arch: string;
@@ -266,6 +288,7 @@ export interface RuntimeEnvInfo {
   agentSummary: string;
   x11Probes: X11ProbeResult[];
   serialPortCount: number;
+  defaultShell?: string | null;
 }
 
 export type HostKeyVerdict =

@@ -160,6 +160,38 @@ impl SftpClient {
             .map_err(|e| RtermError::Sftp(format!("创建远端目录失败 ({path})：{e}")))
     }
 
+    /// 递归创建远端目录（已存在的上级或目标目录将被忽略）。
+    pub async fn create_dir_all(&self, path: &str) -> RtermResult<()> {
+        let trimmed = path.trim();
+        if trimmed.is_empty() || trimmed == "/" || trimmed == "." {
+            return Ok(());
+        }
+        let is_abs = trimmed.starts_with('/');
+        let mut current = if is_abs {
+            String::from("/")
+        } else {
+            String::new()
+        };
+        for seg in trimmed.split('/').filter(|s| !s.is_empty() && *s != ".") {
+            if !current.is_empty() && !current.ends_with('/') {
+                current.push('/');
+            }
+            current.push_str(seg);
+            if self.session.metadata(&current).await.is_ok() {
+                continue;
+            }
+            if let Err(err) = self.session.create_dir(&current).await {
+                // 并发创建或服务端返回泛化 Failure 时二次检查目录是否已存在
+                if self.session.metadata(&current).await.is_err() {
+                    return Err(RtermError::Sftp(format!(
+                        "递归创建远端目录失败 ({current})：{err}"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// 删除远端文件。
     pub async fn remove_file(&self, path: &str) -> RtermResult<()> {
         self.session

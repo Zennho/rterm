@@ -20,6 +20,9 @@
         <button class="tb-btn icon-only" id="btn-new-host" title="新建主机连接">
           <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
         </button>
+        <button class="tb-btn icon-only" id="btn-new-local" title="打开本地终端 (⌘T)">
+          <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+        </button>
         <button class="tb-btn icon-only" id="btn-new-serial" title="新建串口终端连接">
           <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22v-5"/><path d="M9 8V2"/><path d="M15 8V2"/><path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z"/></svg>
         </button>
@@ -120,6 +123,13 @@
               本地 X Server
             </span>
             <span class="env-val warn" id="env-x11-val">探测中…</span>
+          </div>
+          <div class="env-row clickable" id="env-local-row" title="点击打开本地终端 (⌘T)">
+            <span class="env-label">
+              <span class="status-dot local" id="env-local-dot"></span>
+              本地 Shell
+            </span>
+            <span class="env-val" id="env-local-val">点击启动</span>
           </div>
           <div class="env-row clickable" id="env-serial-row" title="点击新建串口连接并刷新端口">
             <span class="env-label">

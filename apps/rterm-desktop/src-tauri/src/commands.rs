@@ -8,14 +8,15 @@ use rterm_auth::{
     list_agent_identities, list_known_hosts, remove_known_host_line,
 };
 use rterm_core::{
-    AppSettings, AuthChallenge, ChallengeAnswer, ConflictPolicy, HostConfig, HostKeyVerdict,
-    HostMetricsSnapshot, KnownHostRecord, RtermError, RtermResult, RuntimeEnvInfo, SecretString,
-    SerialPortInfo, SerialProfile, SerialSessionInfo, SessionEvent, SessionInfo, SftpEntry,
-    TransferProgress, TunnelRule, VaultKeyMeta, X11ChannelStats, X11ProbeResult,
-    host_password_credential_key,
+    AppSettings, AuthChallenge, ChallengeAnswer, ConflictPolicy, DirTransferSummary, HostConfig,
+    HostKeyVerdict, HostMetricsSnapshot, KnownHostRecord, LocalSessionInfo, LocalShellInfo,
+    RtermError, RtermResult, RuntimeEnvInfo, SecretString, SerialPortInfo, SerialProfile,
+    SerialSessionInfo, SessionEvent, SessionInfo, SftpEntry, TransferProgress, TunnelRule,
+    VaultKeyMeta, X11ChannelStats, X11ProbeResult, host_password_credential_key,
 };
+use rterm_local::detect_available_shells;
 use rterm_serial::list_serial_ports;
-use rterm_sftp::list_local_dir;
+use rterm_sftp::{join_remote_path, list_local_dir};
 use rterm_x11::probe_local_x_servers;
 use serde::Serialize;
 use tauri::ipc::{Channel, InvokeResponseBody};
@@ -432,6 +433,125 @@ pub async fn sftp_download(
 }
 
 #[tauri::command]
+pub async fn sftp_upload_dir(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    session_id: String,
+    local_path: String,
+    remote_path: String,
+) -> RtermResult<DirTransferSummary> {
+    let client = state.sessions.get_or_open_sftp(&session_id).await?;
+    state
+        .transfers
+        .enqueue_upload_dir(
+            session_id,
+            client,
+            PathBuf::from(local_path),
+            remote_path,
+            ConflictPolicy::ResumeOrOverwrite,
+            move |progress| {
+                let _ = app.emit("rterm://event", SessionEvent::TransferUpdated { progress });
+            },
+        )
+        .await
+}
+
+#[tauri::command]
+pub async fn sftp_download_dir(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    session_id: String,
+    remote_path: String,
+    local_path: String,
+) -> RtermResult<DirTransferSummary> {
+    let client = state.sessions.get_or_open_sftp(&session_id).await?;
+    state
+        .transfers
+        .enqueue_download_dir(
+            session_id,
+            client,
+            remote_path,
+            PathBuf::from(local_path),
+            ConflictPolicy::ResumeOrOverwrite,
+            move |progress| {
+                let _ = app.emit("rterm://event", SessionEvent::TransferUpdated { progress });
+            },
+        )
+        .await
+}
+
+/// 批量上传拖拽进 SFTP 面板的本地路径（自动区分文件与目录并递归入队）。
+#[tauri::command]
+pub async fn sftp_upload_local_paths(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    session_id: String,
+    local_paths: Vec<String>,
+    remote_dir: String,
+) -> RtermResult<DirTransferSummary> {
+    let client = state.sessions.get_or_open_sftp(&session_id).await?;
+    let mut queued_files = 0usize;
+    let mut created_dirs = 0usize;
+    let mut skipped = 0usize;
+
+    for raw in local_paths {
+        let local_path = PathBuf::from(&raw);
+        let Ok(meta) = tokio::fs::metadata(&local_path).await else {
+            skipped += 1;
+            continue;
+        };
+        let Some(name) = local_path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+            skipped += 1;
+            continue;
+        };
+        let target_remote = join_remote_path(&remote_dir, &name);
+        if meta.is_dir() {
+            let app_cb = app.clone();
+            let summary = state
+                .transfers
+                .enqueue_upload_dir(
+                    session_id.clone(),
+                    client.clone(),
+                    local_path,
+                    target_remote,
+                    ConflictPolicy::ResumeOrOverwrite,
+                    move |progress| {
+                        let _ = app_cb.emit("rterm://event", SessionEvent::TransferUpdated { progress });
+                    },
+                )
+                .await?;
+            queued_files += summary.queued_files;
+            created_dirs += summary.created_dirs;
+            skipped += summary.skipped;
+        } else if meta.is_file() {
+            let app_cb = app.clone();
+            state
+                .transfers
+                .enqueue_upload(
+                    session_id.clone(),
+                    client.clone(),
+                    local_path,
+                    target_remote,
+                    ConflictPolicy::ResumeOrOverwrite,
+                    move |progress| {
+                        let _ = app_cb.emit("rterm://event", SessionEvent::TransferUpdated { progress });
+                    },
+                )
+                .await?;
+            queued_files += 1;
+        } else {
+            skipped += 1;
+        }
+    }
+
+    Ok(DirTransferSummary {
+        queued_files,
+        created_dirs,
+        skipped,
+    })
+}
+
+#[tauri::command]
 pub async fn sftp_list_transfers(state: State<'_, AppState>) -> RtermResult<Vec<TransferProgress>> {
     Ok(state.transfers.list_transfers().await)
 }
@@ -688,6 +808,66 @@ pub async fn serial_set_baud_rate(
         .await
 }
 
+/* ===== 本地终端 PTY 会话 ===== */
+
+#[tauri::command]
+pub fn local_list_shells() -> Vec<LocalShellInfo> {
+    detect_available_shells()
+}
+
+#[tauri::command]
+pub async fn local_open(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    shell_path: Option<String>,
+    cwd: Option<String>,
+    cols: u16,
+    rows: u16,
+    pty_channel: Channel<InvokeResponseBody>,
+) -> RtermResult<LocalSessionInfo> {
+    let event_app = app.clone();
+    state
+        .local_sessions
+        .open_shell(
+            shell_path,
+            cwd,
+            cols,
+            rows,
+            move |evt| {
+                let _ = event_app.emit("rterm://event", evt);
+            },
+            move |_sid, chunk| {
+                let frame = encode_pty_frame("main", &chunk);
+                let _ = pty_channel.send(InvokeResponseBody::Raw(frame));
+            },
+        )
+        .await
+}
+
+#[tauri::command]
+pub async fn local_close(state: State<'_, AppState>, session_id: String) -> RtermResult<()> {
+    state.local_sessions.close(&session_id).await
+}
+
+#[tauri::command]
+pub async fn local_write(
+    state: State<'_, AppState>,
+    session_id: String,
+    data: Vec<u8>,
+) -> RtermResult<()> {
+    state.local_sessions.write(&session_id, data).await
+}
+
+#[tauri::command]
+pub async fn local_resize(
+    state: State<'_, AppState>,
+    session_id: String,
+    cols: u16,
+    rows: u16,
+) -> RtermResult<()> {
+    state.local_sessions.resize(&session_id, cols, rows).await
+}
+
 #[tauri::command]
 pub async fn get_runtime_env() -> RuntimeEnvInfo {
     let agent = list_agent_identities(None).await;
@@ -696,6 +876,7 @@ pub async fn get_runtime_env() -> RuntimeEnvInfo {
         Err(_) => (false, "未检测到 Agent".to_owned()),
     };
     let serial_port_count = list_serial_ports().map(|v| v.len()).unwrap_or(0);
+    let default_shell = detect_available_shells().into_iter().next().map(|s| s.name);
     RuntimeEnvInfo {
         os: std::env::consts::OS.to_owned(),
         arch: std::env::consts::ARCH.to_owned(),
@@ -703,5 +884,6 @@ pub async fn get_runtime_env() -> RuntimeEnvInfo {
         agent_summary,
         x11_probes: probe_local_x_servers(),
         serial_port_count,
+        default_shell,
     }
 }

@@ -636,6 +636,37 @@ pub struct SerialSessionInfo {
     pub hex_display: bool,
 }
 
+/// 递归目录传输汇总结果。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DirTransferSummary {
+    pub queued_files: usize,
+    pub created_dirs: usize,
+    pub skipped: usize,
+}
+
+/// 本机探测到的可用 Shell 信息。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalShellInfo {
+    pub id: String,
+    pub name: String,
+    pub path: String,
+    pub is_default: bool,
+}
+
+/// 活跃本地终端会话元信息。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalSessionInfo {
+    pub session_id: String,
+    pub shell_name: String,
+    pub shell_path: String,
+    pub cwd: String,
+    pub cols: u16,
+    pub rows: u16,
+}
+
 /// 运行时宿主环境信息。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -647,4 +678,6 @@ pub struct RuntimeEnvInfo {
     pub x11_probes: Vec<X11ProbeResult>,
     #[serde(default)]
     pub serial_port_count: usize,
+    #[serde(default)]
+    pub default_shell: Option<String>,
 }

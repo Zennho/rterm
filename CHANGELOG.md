@@ -2,6 +2,16 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 规范与语义化版本控制（SemVer）。
 
+## [0.1.5] - 2026-12-26
+
+### 新增与优化 (Added & Changed)
+- **跨平台本地终端内核 `rterm-local`**：基于 `portable-pty 0.9` 支持 macOS / Linux / Windows 本地 Shell 自动探测（`$SHELL`、`/etc/shells`、`zsh`/`bash`/`fish`/`sh`/`pwsh`/`powershell`/`cmd`/Git Bash/`wsl`）、窗口尺寸动态同步与退出感知；采用独立聚合线程 + `recv_timeout(8ms)` 微批合并（16KB 上限），确保交互式短输出低延迟实时送达且大流量高吞吐推送。
+- **终端工作台本地 Shell 集成**：新增 `local_list_shells` / `local_open` / `local_close` / `local_write` / `local_resize` 5 个 Tauri IPC 命令；顶栏新增本地终端按钮（`⌘T` / `Ctrl+T`），侧栏环境区、空状态页与 `⌘K` 命令面板支持一键启动或选择 Shell，支持 OSC 7 目录显示、清屏与进程退出后重启。
+- **终端内嵌搜索（`@xterm/addon-search`）**：SSH 主/分屏终端、串口与本地终端全部支持 `⌘F` / `Ctrl+F`（分屏自动定位当前聚焦窗格）及头部「搜索」按钮唤起浮动搜索条，提供区分大小写（`Aa`）、全词匹配（`\b`）、正则（`.*`）、匹配计数与 `Enter` / `Shift+Enter` 上下跳转。
+- **SFTP 递归目录传输与双模式拖拽**：`rterm-sftp` 新增 `create_dir_all`、`enqueue_upload_dir`、`enqueue_download_dir`、`collect_local_tree`（自动跳过符号链接防循环，复用并发信号量、限速与 BLAKE3 断点续传）及 `sftp_upload_dir` / `sftp_download_dir` / `sftp_upload_local_paths` 命令；SFTP 面板支持中间 `→` / `←` 递归传目录、面板内 HTML5 跨栏拖拽，以及从操作系统文件管理器拖入文件/文件夹自动递归上传。
+- **SFTP 跟随终端目录（OSC 7）与路径直编**：`TerminalView` 安全解析 OSC 7（UTF-8 百分号解码与 Windows 路径规范化），SFTP 顶栏新增「跟随终端」开关（持久化偏好、160ms 防抖静默切换），终端头部目录标签支持点击同步面板，本地/远端路径栏改为可直接编辑回车跳转。
+- **测试与 CI 升级**：新增 `rterm-local` 单元测试（含真实 PTY 读写/resize/关闭集成测试）与 `rterm-sftp` 递归目录扫描单测，CI 纳入 `rterm-local` 回归验证。
+
 ## [0.1.4] - 2026-12-26
 
 ### 新增与优化 (Added & Changed)

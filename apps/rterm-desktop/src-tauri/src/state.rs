@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rterm_core::{ChallengeAnswer, ConfigStore, FileSecretStore, MemorySecretStore, SecretStore};
+use rterm_local::LocalPtyManager;
 use rterm_serial::SerialManager;
 use rterm_sftp::TransferManager;
 use rterm_ssh::SessionManager;
@@ -53,13 +54,14 @@ pub struct AppState {
     pub secrets: Arc<dyn SecretStore>,
     pub sessions: Arc<SessionManager>,
     pub serial_sessions: Arc<SerialManager>,
+    pub local_sessions: Arc<LocalPtyManager>,
     pub transfers: Arc<TransferManager>,
     /// 挂起等待前端确认的认证/HostKey 质询表。
     pub pending_challenges: Arc<Mutex<HashMap<String, oneshot::Sender<ChallengeAnswer>>>>,
 }
 
 impl AppState {
-    /// 初始化应用持久化目录、本地加密凭据库、会话池、串口管理器与 SFTP 传输调度器。
+    /// 初始化应用持久化目录、本地加密凭据库、会话池、串口管理器、本地 PTY 管理器与 SFTP 传输调度器。
     pub fn bootstrap() -> Self {
         let config = Arc::new(
             ConfigStore::open_default()
@@ -69,6 +71,7 @@ impl AppState {
         let secrets = open_local_secret_store(config.base_dir());
         let sessions = Arc::new(SessionManager::new());
         let serial_sessions = Arc::new(SerialManager::new());
+        let local_sessions = Arc::new(LocalPtyManager::new());
         let transfers = Arc::new(TransferManager::new(
             settings.sftp_concurrency,
             settings.sftp_speed_limit_bps,
@@ -78,6 +81,7 @@ impl AppState {
             secrets,
             sessions,
             serial_sessions,
+            local_sessions,
             transfers,
             pending_challenges: Arc::new(Mutex::new(HashMap::new())),
         }

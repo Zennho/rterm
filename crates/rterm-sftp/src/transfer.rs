@@ -6,7 +6,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use rterm_core::{
-    ConflictPolicy, RtermError, RtermResult, TransferDirection, TransferProgress, TransferStatus,
+    ConflictPolicy, DirTransferSummary, RtermError, RtermResult, TransferDirection,
+    TransferProgress, TransferStatus,
 };
 use russh_sftp::protocol::OpenFlags;
 use tokio::fs::{File as LocalFile, OpenOptions as LocalOpenOptions};
@@ -325,6 +326,173 @@ impl TransferManager {
 
         Ok(init)
     }
+
+    /// 递归上传本地目录到远端目标目录，复用信号量并发队列与 BLAKE3 断点续传。
+    pub async fn enqueue_upload_dir<F>(
+        &self,
+        session_id: String,
+        client: SftpClient,
+        local_dir: PathBuf,
+        remote_dir: String,
+        policy: ConflictPolicy,
+        on_progress: F,
+    ) -> RtermResult<DirTransferSummary>
+    where
+        F: Fn(TransferProgress) + Send + Sync + Clone + 'static,
+    {
+        if !local_dir.is_dir() {
+            return Err(RtermError::InvalidInput(format!(
+                "源路径不是本地目录：{}",
+                local_dir.display()
+            )));
+        }
+
+        let local_root = local_dir.clone();
+        let remote_root = remote_dir.clone();
+        let (dirs_to_create, files, skipped) =
+            tokio::task::spawn_blocking(move || collect_local_tree(&local_root, &remote_root))
+                .await
+                .map_err(|e| RtermError::Sftp(format!("扫描本地目录失败：{e}")))??;
+
+        let mut created_dirs = 0usize;
+        for dir in &dirs_to_create {
+            client.create_dir_all(dir).await?;
+            created_dirs += 1;
+        }
+
+        let mut queued_files = 0usize;
+        for (local_file, remote_file) in files {
+            self.enqueue_upload(
+                session_id.clone(),
+                client.clone(),
+                local_file,
+                remote_file,
+                policy,
+                on_progress.clone(),
+            )
+            .await?;
+            queued_files += 1;
+        }
+
+        Ok(DirTransferSummary {
+            queued_files,
+            created_dirs,
+            skipped,
+        })
+    }
+
+    /// 递归下载远端目录到本地目标目录，复用信号量并发队列与 BLAKE3 断点续传。
+    pub async fn enqueue_download_dir<F>(
+        &self,
+        session_id: String,
+        client: SftpClient,
+        remote_dir: String,
+        local_dir: PathBuf,
+        policy: ConflictPolicy,
+        on_progress: F,
+    ) -> RtermResult<DirTransferSummary>
+    where
+        F: Fn(TransferProgress) + Send + Sync + Clone + 'static,
+    {
+        let mut stack = vec![(remote_dir.clone(), local_dir.clone())];
+        let mut files: Vec<(String, PathBuf)> = Vec::new();
+        let mut created_dirs = 0usize;
+        let mut skipped = 0usize;
+
+        while let Some((cur_remote, cur_local)) = stack.pop() {
+            tokio::fs::create_dir_all(&cur_local).await?;
+            created_dirs += 1;
+
+            let (_resolved, entries) = client.list_dir(&cur_remote).await?;
+            for entry in entries {
+                if entry.is_symlink {
+                    skipped += 1;
+                    continue;
+                }
+                let target_local = cur_local.join(&entry.name);
+                if entry.is_dir {
+                    stack.push((entry.full_path, target_local));
+                } else {
+                    files.push((entry.full_path, target_local));
+                }
+            }
+        }
+
+        let mut queued_files = 0usize;
+        for (remote_file, local_file) in files {
+            self.enqueue_download(
+                session_id.clone(),
+                client.clone(),
+                remote_file,
+                local_file,
+                policy,
+                on_progress.clone(),
+            )
+            .await?;
+            queued_files += 1;
+        }
+
+        Ok(DirTransferSummary {
+            queued_files,
+            created_dirs,
+            skipped,
+        })
+    }
+}
+
+/// 拼接远端 POSIX 路径，确保斜杠唯一。
+pub fn join_remote_path(dir: &str, name: &str) -> String {
+    let d = dir.trim_end_matches('/');
+    let n = name.trim_start_matches('/');
+    if d.is_empty() {
+        format!("/{n}")
+    } else {
+        format!("{d}/{n}")
+    }
+}
+
+/// 递归扫描本地目录树并生成远端待创建目录与文件映射（自动跳过符号链接以防循环）。
+pub fn collect_local_tree(
+    local_root: &Path,
+    remote_root: &str,
+) -> RtermResult<(Vec<String>, Vec<(PathBuf, String)>, usize)> {
+    let mut stack = vec![(local_root.to_path_buf(), remote_root.to_owned())];
+    let mut dirs = Vec::new();
+    let mut files = Vec::new();
+    let mut skipped = 0usize;
+
+    while let Some((cur_local, cur_remote)) = stack.pop() {
+        dirs.push(cur_remote.clone());
+        let read_dir = std::fs::read_dir(&cur_local).map_err(|e| {
+            RtermError::Sftp(format!("无法遍历本地目录 ({})：{e}", cur_local.display()))
+        })?;
+        let mut entries: Vec<_> = read_dir.filter_map(Result::ok).collect();
+        entries.sort_by_key(|e| e.file_name());
+
+        for item in entries {
+            let path = item.path();
+            let meta = match std::fs::symlink_metadata(&path) {
+                Ok(m) => m,
+                Err(_) => {
+                    skipped += 1;
+                    continue;
+                }
+            };
+            if meta.file_type().is_symlink() {
+                skipped += 1;
+                continue;
+            }
+            let name = item.file_name().to_string_lossy().into_owned();
+            let next_remote = join_remote_path(&cur_remote, &name);
+            if meta.is_dir() {
+                stack.push((path, next_remote));
+            } else {
+                files.push((path, next_remote));
+            }
+        }
+    }
+
+    Ok((dirs, files, skipped))
 }
 
 async fn update_terminal_state<F>(

@@ -41,6 +41,10 @@
   --color-serial: oklch(78% 0.14 162);
   --color-serial-soft: oklch(78% 0.14 162 / 0.15);
 
+  /* 本地终端专属语义色（靛紫） */
+  --color-local: oklch(76% 0.13 285);
+  --color-local-soft: oklch(76% 0.13 285 / 0.15);
+
   --color-success: oklch(74% 0.15 152);
   --color-success-soft: oklch(74% 0.15 152 / 0.14);
   --color-warning: oklch(80% 0.15 80);
@@ -101,6 +105,9 @@
 
   --color-serial: oklch(46% 0.13 162);
   --color-serial-soft: oklch(56% 0.14 162 / 0.13);
+
+  --color-local: oklch(50% 0.15 285);
+  --color-local-soft: oklch(56% 0.15 285 / 0.12);
 
   --color-success: oklch(48% 0.14 152);
   --color-success-soft: oklch(56% 0.14 152 / 0.12);

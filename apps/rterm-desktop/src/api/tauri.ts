@@ -1,13 +1,17 @@
 import { Channel, invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
+import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow';
 import type {
   AgentKeySummary,
   AppSettings,
   ChallengeAnswer,
   DirListing,
+  DirTransferSummary,
   HostConfig,
   HostMetricsSnapshot,
   KnownHostRecord,
+  LocalSessionInfo,
+  LocalShellInfo,
   RuntimeEnvInfo,
   SerialPortInfo,
   SerialProfile,
@@ -173,6 +177,47 @@ export async function sftpDownload(sessionId: string, remotePath: string, localP
   return invoke<TransferProgress>('sftp_download', { sessionId, remotePath, localPath });
 }
 
+export async function sftpUploadDir(
+  sessionId: string,
+  localPath: string,
+  remotePath: string
+): Promise<DirTransferSummary> {
+  return invoke<DirTransferSummary>('sftp_upload_dir', { sessionId, localPath, remotePath });
+}
+
+export async function sftpDownloadDir(
+  sessionId: string,
+  remotePath: string,
+  localPath: string
+): Promise<DirTransferSummary> {
+  return invoke<DirTransferSummary>('sftp_download_dir', { sessionId, remotePath, localPath });
+}
+
+export async function sftpUploadLocalPaths(
+  sessionId: string,
+  localPaths: string[],
+  remoteDir: string
+): Promise<DirTransferSummary> {
+  return invoke<DirTransferSummary>('sftp_upload_local_paths', { sessionId, localPaths, remoteDir });
+}
+
+export type WindowDragDropPayload =
+  | { type: 'enter'; paths: string[]; position: { x: number; y: number } }
+  | { type: 'over'; position: { x: number; y: number } }
+  | { type: 'drop'; paths: string[]; position: { x: number; y: number } }
+  | { type: 'leave' };
+
+/** 订阅 Tauri 2 原生窗口文件拖拽事件 */
+export async function subscribeWindowDragDrop(
+  handler: (payload: WindowDragDropPayload) => void
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  const win = getCurrentWebviewWindow();
+  return win.onDragDropEvent((e) => {
+    handler(e.payload as WindowDragDropPayload);
+  });
+}
+
 export async function sftpListTransfers(): Promise<TransferProgress[]> {
   if (!isTauriRuntime()) return [];
   return invoke<TransferProgress[]>('sftp_list_transfers');
@@ -316,6 +361,46 @@ export async function serialSetBaudRate(sessionId: string, baudRate: number): Pr
   return invoke('serial_set_baud_rate', { sessionId, baudRate });
 }
 
+/* ===== 本地终端 PTY API ===== */
+
+export async function localListShells(): Promise<LocalShellInfo[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<LocalShellInfo[]>('local_list_shells');
+}
+
+export async function localOpen(
+  shellPath: string | null,
+  cwd: string | null,
+  cols: number,
+  rows: number,
+  onFrame: (paneId: string, data: Uint8Array) => void
+): Promise<LocalSessionInfo> {
+  const ch = new Channel<ArrayBuffer>();
+  ch.onmessage = (raw) => {
+    const decoded = decodePtyFrame(raw);
+    onFrame(decoded.paneId, decoded.data);
+  };
+  return invoke<LocalSessionInfo>('local_open', {
+    shellPath,
+    cwd,
+    cols,
+    rows,
+    ptyChannel: ch
+  });
+}
+
+export async function localClose(sessionId: string): Promise<void> {
+  return invoke('local_close', { sessionId });
+}
+
+export async function localWrite(sessionId: string, data: Uint8Array): Promise<void> {
+  return invoke('local_write', { sessionId, data: Array.from(data) });
+}
+
+export async function localResize(sessionId: string, cols: number, rows: number): Promise<void> {
+  return invoke('local_resize', { sessionId, cols, rows });
+}
+
 export async function getRuntimeEnv(): Promise<RuntimeEnvInfo> {
   if (!isTauriRuntime()) {
     return {
@@ -324,6 +409,7 @@ export async function getRuntimeEnv(): Promise<RuntimeEnvInfo> {
       agentAvailable: false,
       agentSummary: '浏览器预览模式',
       serialPortCount: 0,
+      defaultShell: null,
       x11Probes: [
         {
           platform: 'macos',
