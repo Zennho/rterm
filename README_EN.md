@@ -4,9 +4,9 @@
 
 # rterm
 
-**A modern cross-platform SSH client built with Rust & Tauri 2**
+**A modern cross-platform SSH, Serial & Local terminal workbench built with Rust & Tauri 2**
 
-Multi-factor auth fallback · Secure X11 forwarding proxy · Resumable SFTP (BLAKE3) · Agentless real-time monitoring
+Multi-factor auth fallback · Local PTY · Serial console · Secure X11 proxy · Drag-and-drop resumable SFTP · Agentless monitoring
 
 <p>
   <a href="https://github.com/Zennho/rterm/releases/latest"><img src="https://img.shields.io/github/v/release/Zennho/rterm?style=flat-square&color=0891b2&label=Release" alt="Release" /></a>
@@ -31,11 +31,12 @@ Multi-factor auth fallback · Secure X11 forwarding proxy · Resumable SFTP (BLA
 
 ## Highlights
 
-`rterm` replaces legacy C/OpenSSL-bound SSH clients with a **pure-Rust async core (`russh` + `russh-sftp` + `tokio`)** paired with a lightweight **Tauri 2 + `@xterm/xterm`** desktop frontend:
+`rterm` replaces legacy C/OpenSSL-bound clients with a **pure-Rust async core (`russh` + `russh-sftp` + `serialport` + `portable-pty` + `tokio`)** paired with a lightweight **Tauri 2 + `@xterm/xterm`** desktop frontend:
 
+- **Three Protocols in One Workbench**: Manage **SSH sessions** (with split PTY panes), **cross-platform Serial consoles** (live baud rate switching, DTR/RTS, Break, HEX view), and **Local Shell terminals** (auto-detecting Zsh/Bash/Fish/PowerShell/CMD/WSL) from a unified tab strip and `⌘K` palette.
 - **Single-Connection Multiplexing**: One authenticated SSH session powers split PTY panes, dual-pane SFTP, X11 reverse channels, port forwarding (`-L` / `-R` / `-D`), and telemetry probes without re-authenticating.
-- **High-Throughput Binary Terminal Stream**: Streams raw PTY bytes over Tauri 2 `InvokeResponseBody::Raw` with `8ms / 16KB` micro-batching into WebGL-accelerated `@xterm/xterm`.
-- **Secure by Default**: Secrets are wrapped in `ZeroizeOnDrop` and stored in native OS keyrings; `Agent Forwarding` is disabled by default; X11 defaults to `Untrusted (-X)` with spoofed `MIT-MAGIC-COOKIE-1` replacement; `known_hosts` mismatches trigger explicit hard warnings.
+- **High-Throughput Binary Stream & Search**: Streams raw PTY bytes over Tauri 2 `InvokeResponseBody::Raw` with `8ms / 16KB` micro-batching (and bounded 8ms aggregation for local PTYs) into WebGL-accelerated `@xterm/xterm` with built-in **`@xterm/addon-search` (`⌘F` / `Ctrl+F`)**.
+- **Secure by Default**: Secrets are wrapped in `ZeroizeOnDrop` and stored in an app-local **AES-256-GCM encrypted store** (`credentials.key` + `credentials.enc`, `0600` on Unix, avoiding repeated macOS Keychain prompts); `Agent Forwarding` is disabled by default; X11 defaults to `Untrusted (-X)` with spoofed `MIT-MAGIC-COOKIE-1` replacement; `known_hosts` mismatches trigger explicit hard warnings.
 - **Agentless Real-Time Monitoring**: Runs a single combined POSIX `/proc` probe (with graceful fallback on non-Linux hosts) over a reused `exec` channel, computing deltas locally inside a 300-point ring buffer.
 
 ---
@@ -71,7 +72,10 @@ Multi-factor auth fallback · Secure X11 forwarding proxy · Resumable SFTP (BLA
 
 - **Authentication**: Password, PublicKey (Ed25519 / ECDSA / RSA), SSH Agent (`SSH_AUTH_SOCK` / Named Pipe / Pageant), Keyboard-Interactive (2FA / PAM), OpenSSH Certificate (`-cert.pub`), and FIDO2 / SK (`sk-ssh-ed25519@openssh.com`).
 - **X11 Forwarding**: 128-bit spoofed `MIT-MAGIC-COOKIE-1` generation, constant-time validation, little/big-endian X11 Setup rewriting, local `~/.Xauthority` replacement, and auto-probing for macOS (XQuartz), Linux (X11 / XWayland), and Windows (VcXsrv / X410 / WSLg).
-- **SFTP Engine**: Dual-pane browsing, `mkdir`, `chmod`, `rm`, 64 KiB async streaming transfers, **BLAKE3 tail-checksum resume**, semaphore concurrency control, global bandwidth limiting, pause/resume/cancel, and 100ms throttled progress events.
+- **SFTP Engine**: Dual-pane browsing with editable path bars, `mkdir`, `chmod`, `rm`, **recursive directory upload/download**, **in-panel & OS native drag-and-drop**, **OSC 7 follow terminal folder**, 64 KiB async streaming transfers, **BLAKE3 tail-checksum resume**, semaphore concurrency control, global bandwidth limiting, pause/resume/cancel, and 100ms throttled progress events.
+- **Local Terminal (`rterm-local`)**: Cross-platform POSIX PTY / Windows ConPTY via `portable-pty 0.9`, automatic shell detection (`zsh` / `bash` / `fish` / `sh` / `pwsh` / `powershell` / `cmd` / Git Bash / `wsl`), `⌘T` / `Ctrl+T` quick launch, OSC 7 cwd tracking, search, clear, and one-click restart.
+- **Serial Console (`rterm-serial`)**: Cross-platform port discovery via `serialport 4` (macOS `cu.*` deduplication & USB priority), live baud rate switching, DTR/RTS signals, Break pulse, local echo, CR/LF/CRLF line endings, timestamped HEX dump view, and collapsible quick-send bar.
+- **Terminal Search**: Built-in floating search bar (`@xterm/addon-search`) across SSH (main/split), Serial, and Local panes with `⌘F` / `Ctrl+F`, case sensitivity, whole word, regex, match counter, and `Enter` / `Shift+Enter` navigation.
 - **Networking**: Recursive `ProxyJump` (cycle-safe depth limit), Local (`-L`), Remote (`-R`), and RFC 1928 Dynamic SOCKS5 (`-D`) forwarding.
 
 ---
@@ -82,8 +86,11 @@ Multi-factor auth fallback · Secure X11 forwarding proxy · Resumable SFTP (BLA
 
 Grab the latest artifact from [GitHub Releases](https://github.com/Zennho/rterm/releases/latest):
 
-- **macOS (Apple Silicon `aarch64`)**: `rterm_0.1.5_aarch64.dmg` (drag `rterm.app` into `/Applications`).
+- **macOS**: `rterm_0.1.5_aarch64.dmg` (Apple Silicon) / `rterm_0.1.5_x64.dmg` (Intel) — drag `rterm.app` into `/Applications`.
+- **Linux (`x86_64`)**: `rterm_0.1.5_amd64.AppImage` / `rterm_0.1.5_amd64.deb` / `rterm-0.1.5-1.x86_64.rpm`.
+- **Windows (`x86_64`)**: `rterm_0.1.5_x64-setup.exe` (NSIS) / `rterm_0.1.5_x64_en-US.msi`.
 - **Auto-update**: Starting from `v0.1.1`, rterm automatically checks GitHub Releases (`latest.json` with Minisign signature verification) and downloads updates silently in the background.
+- **Note (upgrading from ≤ `v0.1.2`)**: Starting in `v0.1.3`, saved passwords moved from OS keyrings to an app-local AES-256-GCM encrypted file (to avoid repeated macOS Keychain prompts). Upgrading from ≤ `v0.1.2` requires re-entering passwords once; future updates preserve them automatically.
 - Verify checksums with `shasum -a 256 -c SHA256SUMS.txt`.
 - If macOS Gatekeeper flags the unsigned preview build, clear the quarantine attribute: `xattr -cr /Applications/rterm.app`.
 

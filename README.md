@@ -4,9 +4,9 @@
 
 # rterm
 
-**基于 Rust + Tauri 2 构建的全平台现代 SSH 客户端**
+**基于 Rust + Tauri 2 构建的全平台现代 SSH · 串口 · 本地终端工作台**
 
-原生整合多认证回退链 · 安全 X11 图形转发代理 · BLAKE3 断点续传 SFTP · 零侵入实时性能监控
+多认证回退链 · 本地终端 · 串口调试 · 安全 X11 转发 · 拖拽/续传 SFTP · 零侵入性能监控
 
 <p>
   <a href="https://github.com/Zennho/rterm/releases/latest"><img src="https://img.shields.io/github/v/release/Zennho/rterm?style=flat-square&color=0891b2&label=Release" alt="Release" /></a>
@@ -40,11 +40,12 @@
 
 ## 核心亮点
 
-`rterm` 摒弃了传统 SSH 工具依赖 C/OpenSSL 动态库绑定或沉重远端 Agent 的架构，完全基于 **纯 Rust 异步内核（`russh` + `russh-sftp` + `tokio`）** 与轻量 **Tauri 2 + `@xterm/xterm`** 渲染层构建：
+`rterm` 摒弃了传统终端工具依赖 C/OpenSSL 动态库绑定或沉重远端 Agent 的架构，完全基于 **纯 Rust 异步内核（`russh` + `russh-sftp` + `serialport` + `portable-pty` + `tokio`）** 与轻量 **Tauri 2 + `@xterm/xterm`** 渲染层构建：
 
+- **三协议统一工作台**：同时覆盖 **SSH 远程会话**（含左右分屏 PTY）、**跨平台串口终端**（热切换波特率、DTR/RTS、Break、HEX 对照）与 **本地 Shell 终端**（自动探测 Zsh/Bash/Fish/PowerShell/CMD/WSL），统一标签栏与 `⌘K` 检索。
 - **单连接多通道复用**：一个已认证 SSH 会话同时承载交互式 PTY（含左右分屏）、双栏 SFTP 子系统、X11 反向图形通道、端口转发与性能采集，免去重复握手与二次认证。
-- **高帧率二进制终端流**：弃用 JSON 逐行推送，采用 Tauri 2 `InvokeResponseBody::Raw` 直传原始 PTY 字节流 + `8ms / 16KB` 微批合并，搭配 `@xterm/xterm` WebGL 渲染（自动回退），高频日志刷屏依然响应迅捷。
-- **安全默认优先（Secure by Default）**：密码、Passphrase 与 Cookie 均包裹在 `ZeroizeOnDrop` 内存中自动擦除并托管于系统原生密钥链；`Agent Forwarding` 默认禁用；`X11` 默认启用 `Untrusted (-X)` 隔离与欺骗 Cookie 替换代理；`HostKey` 指纹变更默认强告警阻断。
+- **高帧率二进制终端流与内嵌搜索**：采用 Tauri 2 `InvokeResponseBody::Raw` 直传原始 PTY 字节流 + `8ms / 16KB` 微批合并（本地 PTY 使用 `recv_timeout(8ms)` 聚合防止提示符滞留），搭配 `@xterm/xterm` WebGL 渲染与 **`@xterm/addon-search`（`⌘F` / `Ctrl+F`）**。
+- **安全默认优先（Secure by Default）**：密码与私钥口令包裹在 `ZeroizeOnDrop` 内存中自动擦除，持久化于软件自有配置目录的 **AES-256-GCM 本地加密凭据库**（`credentials.key` + `credentials.enc`，Unix 强制 `0600` 权限，彻底免除 macOS Keychain 反复弹窗）；`Agent Forwarding` 默认禁用；`X11` 默认启用 `Untrusted (-X)` 隔离与欺骗 Cookie 替换代理；`HostKey` 指纹变更默认强告警阻断。
 - **零侵入式性能监控**：无需向目标服务器安装任何 Daemon 或探针进程，单次合并 POSIX 脚本采集 Linux `/proc`（非 Linux 目标自动降级），本地增量差分计算并维护 300 点环形缓冲区。
 
 ---
@@ -84,7 +85,7 @@
 
 | 认证方式 | 协议 / 实现细节 | 凭据存储与安全策略 | 状态 |
 | :--- | :--- | :--- | :---: |
-| **Password** | RFC 4252 密码认证，支持连接时弹窗与回车提交 | 托管于 Keychain / Secret Service / Credential Manager | ✅ |
+| **Password** | RFC 4252 密码认证，支持连接时弹窗、主机配置预存与清除 | 软件自有配置目录 AES-256-GCM 加密文件（`0600`，免系统弹窗） | ✅ |
 | **PublicKey** | Ed25519 / ECDSA / RSA（自动协商 `best_supported_rsa_hash`） | 支持本地私钥与 Vault 托管生成（`chmod 0600`） | ✅ |
 | **SSH Agent** | Unix `SSH_AUTH_SOCK`（含 macOS launchd）、Windows Named Pipe / Pageant | 默认强制关闭 `ForwardAgent` | ✅ |
 | **2FA / PAM** | `keyboard-interactive` 多轮动态质询应答 | 内存 `ZeroizeOnDrop`，不落盘 | ✅ |
@@ -102,13 +103,24 @@
   - **Linux**：优先 `/tmp/.X11-unix/X<n>`，兼容 XWayland 与 `xauth`
   - **Windows**：探测 `127.0.0.1:6000+<screen>`（兼容 VcXsrv / X410 / MobaXterm / WSLg）
 
-### 3. SFTP 文件传输引擎与性能监控
+### 3. SFTP、本地终端、串口与性能监控
 
 | 子系统 | 核心能力 |
 | :--- | :--- |
-| **SFTP 双栏引擎** | 通道复用免重连、本地/远端目录浏览、新建目录、`chmod` 权限修改、删除；`TransferManager` 提供信号量并发控制、64 KiB 异步分片传输、**BLAKE3 尾部 64 KiB 校验断点续传**、全局限速、暂停/恢复/取消与 100ms 节流进度上报 |
-| **零侵入性能监控** | 单次合并 POSIX 探针采集 Linux `/proc/stat`、`/proc/meminfo`、`/proc/loadavg`、`/proc/net/dev`、`/proc/diskstats`、`df -Pk`、`ps`；增量差分计算 CPU 总量与多核利用率、内存分段、网络 RX/TX 带宽、磁盘挂载与 Top 进程；支持 `1s / 2s / 5s` 采样与暂停 |
+| **SFTP 双栏引擎** | 通道复用免重连、本地/远端路径直编跳转、新建目录、`chmod` 权限修改、删除；支持**递归目录上传/下载**、**面板内 HTML5 跨栏拖拽与操作系统文件管理器拖入上传**、**OSC 7 自动跟随终端目录**；`TransferManager` 提供信号量并发控制、64 KiB 分片、**BLAKE3 尾部 64 KiB 校验断点续传**、全局限速、暂停/恢复/取消与 100ms 节流进度上报 |
+| **本地终端 (`rterm-local`)** | 基于 `portable-pty 0.9` 跨平台支持 POSIX PTY / Windows ConPTY；自动探测 `$SHELL`、`/etc/shells`、`zsh`/`bash`/`fish`/`sh`/`pwsh`/`powershell`/`cmd`/Git Bash/`wsl`；支持 `⌘T` 一键启动、多 Shell 下拉新建、OSC 7 目录显示、搜索、清屏与退出后重启 |
+| **串口终端 (`rterm-serial`)** | 基于 `serialport 4` 自动发现本机串口（macOS 去重 `tty.*` 优先 `cu.*` 与 USB）；支持不断线热切波特率、DTR/RTS 控制、Break 脉冲、本地回显、CR/LF/CRLF 行尾切换、毫秒时间戳 16 字节对照 HEX 接收与底部快捷文本/HEX 发送栏 |
+| **终端搜索** | 基于 `@xterm/addon-search`，覆盖 SSH 主/分屏、串口与本地终端；支持 `⌘F` / `Ctrl+F` 唤起、区分大小写（`Aa`）、全词匹配（`\b`）、正则（`.*`）、匹配计数与 `Enter` / `Shift+Enter` 跳转 |
+| **零侵入性能监控** | 单次合并 POSIX 探针采集 Linux `/proc/stat`、`/proc/meminfo`、`/proc/loadavg`、`/proc/net/dev`、`/proc/diskstats`、`df -Pk`、`ps`；增量差分计算 CPU 总量与多核利用率、内存分段、网络 RX/TX 带宽、磁盘挂载与 Top 进程；支持 `1s / 2s / 5s` 采样、暂停与异常诊断卡片 |
 | **隧道与跳板机** | 支持递归 `ProxyJump`（最大深度 4 防循环）、Local (`-L`)、Remote (`-R`) 与完整 RFC 1928 Dynamic SOCKS5 (`-D`) 代理 |
+
+### 4. 常用快捷键
+
+| 快捷键 | 功能 |
+| :--- | :--- |
+| `⌘K` / `Ctrl+K` | 打开命令面板（检索主机、串口、本地 Shell、视图与检查更新） |
+| `⌘T` / `Ctrl+T` | 新建本地终端标签（默认 Shell） |
+| `⌘F` / `Ctrl+F` | 在当前聚焦终端窗格内打开搜索条（`Enter` 下一个，`Shift+Enter` 上一个，`Esc` 关闭） |
 
 ---
 
@@ -117,25 +129,27 @@
 ```mermaid
 flowchart LR
     subgraph FE["Tauri 2 前端 (Vite + TypeScript)"]
-        XTERM["xterm.js (WebGL / Fit)"]
-        SFTPUI["双栏 SFTP 与传输队列"]
+        XTERM["xterm.js (WebGL / Fit / Search / OSC 7)"]
+        SFTPUI["双栏 SFTP (递归 / 拖拽 / 跟随目录)"]
         MONUI["Canvas 实时遥测面板"]
-        VAULTUI["Vault / X11 与隧道视图"]
+        VAULTUI["Vault / X11 / 隧道 / 串口配置"]
     end
 
     subgraph IPC["Tauri 2 IPC"]
         RAW["Binary Channel (InvokeResponseBody::Raw)"]
-        CMD["invoke Commands (39 个接口)"]
+        CMD["invoke Commands (61 个接口)"]
         EVT["rterm://event 异步事件流"]
     end
 
     subgraph RS["Rust Workspace (Tokio)"]
-        CORE["rterm-core (模型 / Zeroize / Keyring)"]
+        CORE["rterm-core (模型 / Zeroize / AES-256-GCM)"]
         AUTH["rterm-auth (6 类认证 / known_hosts)"]
         X11["rterm-x11 (Cookie 替换代理)"]
-        SFTP["rterm-sftp (并发 / BLAKE3 续传)"]
+        SFTP["rterm-sftp (并发 / 递归 / BLAKE3 续传)"]
         MON["rterm-monitor (差分解析 / 环形缓冲)"]
         SSH["rterm-ssh (russh 会话 / ProxyJump / L·R·D)"]
+        SERIAL["rterm-serial (serialport 串口会话)"]
+        LOCAL["rterm-local (portable-pty 本地终端)"]
     end
 
     XTERM <--> RAW
@@ -143,13 +157,21 @@ flowchart LR
     MONUI <-- EVT
     VAULTUI <--> CMD
     RAW <--> SSH
+    RAW <--> SERIAL
+    RAW <--> LOCAL
     CMD <--> SSH
+    CMD <--> SERIAL
+    CMD <--> LOCAL
     EVT <-- SSH
+    EVT <-- SERIAL
+    EVT <-- LOCAL
     SSH --> CORE
     SSH --> AUTH
     SSH --> X11
     SSH --> SFTP
     SSH --> MON
+    SERIAL --> CORE
+    LOCAL --> CORE
 ```
 
 ### Cargo Workspace 目录结构
@@ -157,19 +179,21 @@ flowchart LR
 ```text
 rterm/
 ├── crates/
-│   ├── rterm-core/        # 统一错误、SecretString 零化、领域模型、系统密钥链与原子持久化
+│   ├── rterm-core/        # 统一错误、SecretString 零化、领域模型、本地 AES-256-GCM 凭据库与原子持久化
 │   ├── rterm-auth/        # 6 类认证调度器、known_hosts 校验、SSH Agent 与 Ed25519 Vault 生成
 │   ├── rterm-x11/         # 欺骗 Cookie、.Xauthority 解析、Setup 报文替换与三平台 X Server 探测
-│   ├── rterm-sftp/        # SFTP 双栏操作封装与并发/断点续传/限速传输管理器
+│   ├── rterm-sftp/        # SFTP 双栏操作封装、递归目录传输与并发/断点续传/限速传输管理器
 │   ├── rterm-monitor/     # 通用 POSIX 探针、增量差分计算与 300 点环形缓冲
-│   └── rterm-ssh/         # 多会话管理、递归 ProxyJump、PTY 微批合并、X11 与 L/R/D 隧道
+│   ├── rterm-ssh/         # 多会话管理、递归 ProxyJump、PTY 微批合并、X11 与 L/R/D 隧道
+│   ├── rterm-serial/      # 跨平台串口枚举、热切波特率、DTR/RTS 控制与微批读取
+│   └── rterm-local/       # 跨平台 Shell 自动探测、portable-pty 会话与 8ms 低延迟聚合推送
 ├── apps/
 │   └── rterm-desktop/     # Tauri 2 桌面宿主（src-tauri）与 Vite + TypeScript + xterm.js 前端
 ├── design/                # 零构建 HTML/CSS/JS 高保真交互原型
 ├── docs/
 │   ├── architecture.md    # 详细技术架构、协议时序与数据结构契约
 │   └── assets/            # 品牌 SVG 徽标与 README 预览图
-└── .github/workflows/     # CI 自动化测试与跨平台发布构建工作流
+└── .github/workflows/     # CI 自动化测试与跨平台签名发布构建工作流
 ```
 
 > 深入协议时序与核心 Rust Trait 契约请查阅 [docs/architecture.md](docs/architecture.md)。
@@ -182,8 +206,11 @@ rterm/
 
 前往 [GitHub Releases](https://github.com/Zennho/rterm/releases/latest) 下载对应平台安装包：
 
-- **macOS (Apple Silicon `aarch64`)**：下载 `rterm_0.1.5_aarch64.dmg` 打开并拖入 `Applications`。
+- **macOS**：`rterm_0.1.5_aarch64.dmg`（Apple Silicon） / `rterm_0.1.5_x64.dmg`（Intel），打开并拖入 `Applications`。
+- **Linux (`x86_64`)**：`rterm_0.1.5_amd64.AppImage` / `rterm_0.1.5_amd64.deb` / `rterm-0.1.5-1.x86_64.rpm`。
+- **Windows (`x86_64`)**：`rterm_0.1.5_x64-setup.exe`（NSIS） / `rterm_0.1.5_x64_en-US.msi`。
 - **应用内自动更新**：从 `v0.1.1` 起内置基于 GitHub Releases（`latest.json` + Minisign 签名校验）的自动检查与后台静默下载，下载就绪后点击顶栏胶囊即可重启升级。
+- **注意（从 ≤ `v0.1.2` 升级）**：`v0.1.3` 起凭据存储由系统钥匙串切换为本地 AES-256-GCM 加密文件（免系统弹窗），首次从旧版升级需重新输入一次密码；后续版本升级将自动保留。
 - **SHA256 校验**：
   ```bash
   shasum -a 256 -c SHA256SUMS.txt
@@ -248,8 +275,9 @@ cd ../.. && cargo build -p rterm-desktop --features custom-protocol
 - [x] **M2**：6 类 SSH 认证回退链、`known_hosts` 信任校验、跨平台 SSH Agent 与 Ed25519 Vault
 - [x] **M3**：双栏 SFTP 传输引擎（并发调度、BLAKE3 断点续传、限速与暂停恢复）
 - [x] **M4**：X11 欺骗 Cookie 隔离代理、零侵入 `/proc` 性能监控、Local/Remote/SOCKS5 转发与 `v0.1.0` 发布
-- [ ] **M5**：真实 OpenSSH / GPU 集群兼容矩阵压测、Linux & Windows 原生 CI 自动发行与代码签名
-- [ ] **M6**：会话录制回放、多窗格命令广播、SSH Config (`~/.ssh/config`) 一键导入与自定义配色主题
+- [x] **M5**：自动更新（Minisign 签名）、本地 AES-256-GCM 凭据库、macOS/Linux/Windows 全平台 CI 自动发行、跨平台串口终端（`v0.1.4`）、本地终端与 SFTP 拖拽/递归/OSC 7 目录跟随及终端搜索（`v0.1.5`）
+- [ ] **M6**：多窗格命令广播（MultiExec）、`~/.ssh/config` 一键导入、会话录制回放、快捷命令片段（Snippets）与自定义配色主题
+- [ ] **M7**：可选主密码解锁（Argon2id 派生）、内置/联动远程文本编辑与跨平台代码签名公证
 
 ---
 
