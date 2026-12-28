@@ -154,7 +154,7 @@ flowchart LR
 
     XTERM <--> RAW
     SFTPUI <--> CMD
-    MONUI <-- EVT
+    EVT --> MONUI
     VAULTUI <--> CMD
     RAW <--> SSH
     RAW <--> SERIAL
@@ -162,9 +162,9 @@ flowchart LR
     CMD <--> SSH
     CMD <--> SERIAL
     CMD <--> LOCAL
-    EVT <-- SSH
-    EVT <-- SERIAL
-    EVT <-- LOCAL
+    SSH --> EVT
+    SERIAL --> EVT
+    LOCAL --> EVT
     SSH --> CORE
     SSH --> AUTH
     SSH --> X11

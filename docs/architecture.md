@@ -48,7 +48,7 @@ flowchart TD
 
     CMD --> APP
     CHAN <--> APP
-    EVT <-- APP
+    APP --> EVT
 
     APP --> R_SSH
     APP --> R_AUTH
