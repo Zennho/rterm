@@ -206,9 +206,9 @@ rterm/
 
 前往 [GitHub Releases](https://github.com/Zennho/rterm/releases/latest) 下载对应平台安装包：
 
-- **macOS**：`rterm_0.1.5_aarch64.dmg`（Apple Silicon） / `rterm_0.1.5_x64.dmg`（Intel），打开并拖入 `Applications`。
-- **Linux (`x86_64`)**：`rterm_0.1.5_amd64.AppImage` / `rterm_0.1.5_amd64.deb` / `rterm-0.1.5-1.x86_64.rpm`。
-- **Windows (`x86_64`)**：`rterm_0.1.5_x64-setup.exe`（NSIS） / `rterm_0.1.5_x64_en-US.msi`。
+- **macOS**：`rterm_0.1.6_aarch64.dmg`（Apple Silicon） / `rterm_0.1.6_x64.dmg`（Intel），打开并拖入 `Applications`。
+- **Linux (`x86_64`)**：`rterm_0.1.6_amd64.AppImage` / `rterm_0.1.6_amd64.deb` / `rterm-0.1.6-1.x86_64.rpm`。
+- **Windows (`x86_64`)**：`rterm_0.1.6_x64-setup.exe`（NSIS） / `rterm_0.1.6_x64_en-US.msi`。
 - **应用内自动更新**：从 `v0.1.1` 起内置基于 GitHub Releases（`latest.json` + Minisign 签名校验）的自动检查与后台静默下载，下载就绪后点击顶栏胶囊即可重启升级。
 - **注意（从 ≤ `v0.1.2` 升级）**：`v0.1.3` 起凭据存储由系统钥匙串切换为本地 AES-256-GCM 加密文件（免系统弹窗），首次从旧版升级需重新输入一次密码；后续版本升级将自动保留。
 - **SHA256 校验**：

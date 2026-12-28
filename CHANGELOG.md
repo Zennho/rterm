@@ -2,6 +2,14 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 规范与语义化版本控制（SemVer）。
 
+## [0.1.6] - 2026-12-28
+
+### 新增与优化 (Added & Changed)
+- **SFTP 本地磁盘盘符与常用目录快捷切换**：新增 `sftp_list_local_roots` Tauri IPC 命令及 `LocalRootItem` 类型，自动枚举常用目录（主目录、桌面、下载、文档）与平台磁盘/挂载点（Windows `A:\`–`Z:\` 可用盘符、macOS `/` 与 `/Volumes/*`、Linux `/` 与 `/mnt/*` / `/media/*`）；SFTP 本地栏头部新增动态盘符切换按钮与防裁切悬浮下拉菜单（支持 `Esc` 或点击外部关闭，打开时实时刷新）。
+
+### 修复 (Fixed)
+- **Windows 本地路径规范化与上级目录跳转**：`rterm-sftp` 新增 `strip_windows_verbatim` 去除 `fs::canonicalize` 返回的 `\\?\` 扩展前缀（并还原 `\\?\UNC\` 为 `\\`），补充单元测试；修复 `SftpPanel` `parentDir()` 在 Windows 下返回上级目录错误的问题（`C:\Users` → `C:\`，`C:\` → `C:\`）。
+
 ## [0.1.5] - 2026-12-26
 
 ### 新增与优化 (Added & Changed)

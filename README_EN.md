@@ -86,9 +86,9 @@ Multi-factor auth fallback · Local PTY · Serial console · Secure X11 proxy ·
 
 Grab the latest artifact from [GitHub Releases](https://github.com/Zennho/rterm/releases/latest):
 
-- **macOS**: `rterm_0.1.5_aarch64.dmg` (Apple Silicon) / `rterm_0.1.5_x64.dmg` (Intel) — drag `rterm.app` into `/Applications`.
-- **Linux (`x86_64`)**: `rterm_0.1.5_amd64.AppImage` / `rterm_0.1.5_amd64.deb` / `rterm-0.1.5-1.x86_64.rpm`.
-- **Windows (`x86_64`)**: `rterm_0.1.5_x64-setup.exe` (NSIS) / `rterm_0.1.5_x64_en-US.msi`.
+- **macOS**: `rterm_0.1.6_aarch64.dmg` (Apple Silicon) / `rterm_0.1.6_x64.dmg` (Intel) — drag `rterm.app` into `/Applications`.
+- **Linux (`x86_64`)**: `rterm_0.1.6_amd64.AppImage` / `rterm_0.1.6_amd64.deb` / `rterm-0.1.6-1.x86_64.rpm`.
+- **Windows (`x86_64`)**: `rterm_0.1.6_x64-setup.exe` (NSIS) / `rterm_0.1.6_x64_en-US.msi`.
 - **Auto-update**: Starting from `v0.1.1`, rterm automatically checks GitHub Releases (`latest.json` with Minisign signature verification) and downloads updates silently in the background.
 - **Note (upgrading from ≤ `v0.1.2`)**: Starting in `v0.1.3`, saved passwords moved from OS keyrings to an app-local AES-256-GCM encrypted file (to avoid repeated macOS Keychain prompts). Upgrading from ≤ `v0.1.2` requires re-entering passwords once; future updates preserve them automatically.
 - Verify checksums with `shasum -a 256 -c SHA256SUMS.txt`.

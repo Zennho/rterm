@@ -10,6 +10,7 @@ import type {
   HostConfig,
   HostMetricsSnapshot,
   KnownHostRecord,
+  LocalRootItem,
   LocalSessionInfo,
   LocalShellInfo,
   RuntimeEnvInfo,
@@ -151,6 +152,13 @@ export async function terminalResize(sessionId: string, paneId: string, cols: nu
 export async function sftpListLocal(path?: string): Promise<DirListing> {
   if (!isTauriRuntime()) return { path: '~', entries: [] };
   return invoke<DirListing>('sftp_list_local', { path: path ?? null });
+}
+
+export async function sftpListLocalRoots(): Promise<LocalRootItem[]> {
+  if (!isTauriRuntime()) {
+    return [{ label: '根目录 /', path: '/', kind: 'root' }];
+  }
+  return invoke<LocalRootItem[]>('sftp_list_local_roots');
 }
 
 export async function sftpListRemote(sessionId: string, path: string): Promise<DirListing> {

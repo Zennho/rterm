@@ -313,6 +313,110 @@ pub async fn terminal_resize(
 
 /* ===== SFTP 双栏与并发传输队列 ===== */
 
+/// 本地常用目录或磁盘盘符快捷项。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalRootItem {
+    pub label: String,
+    pub path: String,
+    /// `"home"` | `"folder"` | `"drive"` | `"root"`
+    pub kind: String,
+}
+
+#[tauri::command]
+pub fn sftp_list_local_roots() -> Vec<LocalRootItem> {
+    let mut items = Vec::new();
+    let push_dir = |out: &mut Vec<LocalRootItem>, label: &str, path: Option<PathBuf>, kind: &str| {
+        if let Some(p) = path {
+            if p.exists() {
+                let s = p.display().to_string();
+                if !out.iter().any(|existing| existing.path == s) {
+                    out.push(LocalRootItem {
+                        label: label.to_owned(),
+                        path: s,
+                        kind: kind.to_owned(),
+                    });
+                }
+            }
+        }
+    };
+
+    push_dir(&mut items, "主目录", dirs::home_dir(), "home");
+    push_dir(&mut items, "桌面", dirs::desktop_dir(), "folder");
+    push_dir(&mut items, "下载", dirs::download_dir(), "folder");
+    push_dir(&mut items, "文档", dirs::document_dir(), "folder");
+
+    #[cfg(windows)]
+    {
+        for letter in b'A'..=b'Z' {
+            let root = format!("{}:\\", letter as char);
+            if std::path::Path::new(&root).exists() {
+                items.push(LocalRootItem {
+                    label: format!("{}:", letter as char),
+                    path: root,
+                    kind: "drive".to_owned(),
+                });
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        items.push(LocalRootItem {
+            label: "根目录 /".to_owned(),
+            path: "/".to_owned(),
+            kind: "root".to_owned(),
+        });
+        if let Ok(read_dir) = std::fs::read_dir("/Volumes") {
+            let mut vols: Vec<LocalRootItem> = Vec::new();
+            for entry in read_dir.flatten() {
+                let path = entry.path();
+                if let Ok(meta) = std::fs::symlink_metadata(&path) {
+                    if meta.file_type().is_dir() && !meta.file_type().is_symlink() {
+                        let name = entry.file_name().to_string_lossy().into_owned();
+                        vols.push(LocalRootItem {
+                            label: name,
+                            path: path.display().to_string(),
+                            kind: "drive".to_owned(),
+                        });
+                    }
+                }
+            }
+            vols.sort_by(|a, b| a.label.to_lowercase().cmp(&b.label.to_lowercase()));
+            items.extend(vols);
+        }
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        items.push(LocalRootItem {
+            label: "根目录 /".to_owned(),
+            path: "/".to_owned(),
+            kind: "root".to_owned(),
+        });
+        for base in ["/mnt", "/media"] {
+            if let Ok(read_dir) = std::fs::read_dir(base) {
+                let mut mounts: Vec<LocalRootItem> = Vec::new();
+                for entry in read_dir.flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        let name = entry.file_name().to_string_lossy().into_owned();
+                        mounts.push(LocalRootItem {
+                            label: name,
+                            path: path.display().to_string(),
+                            kind: "drive".to_owned(),
+                        });
+                    }
+                }
+                mounts.sort_by(|a, b| a.label.to_lowercase().cmp(&b.label.to_lowercase()));
+                items.extend(mounts);
+            }
+        }
+    }
+
+    items
+}
+
 #[tauri::command]
 pub fn sftp_list_local(path: Option<String>) -> RtermResult<DirListing> {
     let target = path

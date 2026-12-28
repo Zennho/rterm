@@ -2365,3 +2365,100 @@ button {
   font-weight: 600;
   pointer-events: none;
 }
+
+/* ===== SFTP 本地位置 / 盘符快速切换 ===== */
+.sftp-root-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 20px;
+  padding: 0 6px;
+  flex-shrink: 0;
+  border-radius: 4px;
+  border: 1px solid var(--color-line);
+  background: var(--color-surface-2);
+  color: var(--color-text-secondary);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+.sftp-root-btn:hover,
+.sftp-root-btn.open {
+  border-color: var(--color-primary);
+  background: var(--color-primary-soft);
+  color: var(--color-primary);
+}
+.sftp-root-caret {
+  font-size: 9px;
+  line-height: 1;
+  opacity: 0.75;
+}
+.sftp-root-menu {
+  position: fixed;
+  z-index: 1200;
+  min-width: 220px;
+  max-width: 300px;
+  max-height: 320px;
+  overflow-y: auto;
+  padding: 4px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--color-line);
+  background: var(--color-surface);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.28);
+}
+.sftp-root-group-title {
+  padding: 4px 8px 2px;
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--color-muted);
+  user-select: none;
+}
+.sftp-root-sep {
+  height: 1px;
+  margin: 4px 6px;
+  background: var(--color-line-subtle);
+}
+.sftp-root-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 8px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--color-text);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+.sftp-root-item:hover {
+  background: var(--color-surface-2);
+}
+.sftp-root-item.active {
+  background: var(--color-primary-soft);
+  color: var(--color-primary);
+  font-weight: 600;
+}
+.sftp-root-item-label {
+  flex-shrink: 0;
+  font-weight: 500;
+}
+.sftp-root-item-path {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--color-muted);
+  text-align: right;
+}
+.sftp-root-item.active .sftp-root-item-path {
+  color: inherit;
+  opacity: 0.78;
+}

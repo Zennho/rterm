@@ -72,6 +72,12 @@ export interface DirListing {
   entries: SftpEntry[];
 }
 
+export interface LocalRootItem {
+  label: string;
+  path: string;
+  kind: 'home' | 'folder' | 'drive' | 'root';
+}
+
 export interface TransferProgress {
   id: string;
   sessionId: string;

@@ -27,6 +27,17 @@ pub fn format_mode(mode: u32, is_dir: bool, is_symlink: bool) -> String {
     s
 }
 
+/// 去除 Windows `canonicalize` 生成的 `\\?\` 扩展前缀（并还原 `\\?\UNC\` 为 `\\`）。
+pub fn strip_windows_verbatim(path: &str) -> String {
+    if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = path.strip_prefix(r"\\?\") {
+        rest.to_owned()
+    } else {
+        path.to_owned()
+    }
+}
+
 /// 读取本地目录列表，统一映射为 `SftpEntry`。
 pub fn list_local_dir(path: &Path) -> RtermResult<(String, Vec<SftpEntry>)> {
     let canonical = fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path));
@@ -35,7 +46,7 @@ pub fn list_local_dir(path: &Path) -> RtermResult<(String, Vec<SftpEntry>)> {
     for item in fs::read_dir(&canonical)? {
         let item = item?;
         let name = item.file_name().to_string_lossy().into_owned();
-        let full_path = item.path().display().to_string();
+        let full_path = strip_windows_verbatim(&item.path().display().to_string());
         let meta = match fs::symlink_metadata(item.path()) {
             Ok(m) => m,
             Err(_) => continue,
@@ -75,7 +86,8 @@ pub fn list_local_dir(path: &Path) -> RtermResult<(String, Vec<SftpEntry>)> {
     }
 
     entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
-    Ok((canonical.display().to_string(), entries))
+    let resolved = strip_windows_verbatim(&canonical.display().to_string());
+    Ok((resolved, entries))
 }
 
 /// 封装 `russh_sftp::client::SftpSession` 的高级异步客户端。

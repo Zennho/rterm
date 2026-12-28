@@ -36,6 +36,7 @@ fn main() {
             commands::terminal_write,
             commands::terminal_resize,
             commands::sftp_list_local,
+            commands::sftp_list_local_roots,
             commands::sftp_list_remote,
             commands::sftp_mkdir,
             commands::sftp_chmod,

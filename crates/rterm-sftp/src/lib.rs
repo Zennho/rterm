@@ -1,12 +1,20 @@
 pub mod client;
 pub mod transfer;
 
-pub use client::{SftpClient, format_mode, list_local_dir};
+pub use client::{SftpClient, format_mode, list_local_dir, strip_windows_verbatim};
 pub use transfer::{TransferManager, collect_local_tree, join_remote_path};
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strip_windows_verbatim_normalizes_prefixes() {
+        assert_eq!(strip_windows_verbatim(r"\\?\C:\Users\demo"), r"C:\Users\demo");
+        assert_eq!(strip_windows_verbatim(r"\\?\UNC\server\share\dir"), r"\\server\share\dir");
+        assert_eq!(strip_windows_verbatim("/Users/demo"), "/Users/demo");
+        assert_eq!(strip_windows_verbatim(r"D:\"), r"D:\");
+    }
 
     #[test]
     fn format_mode_matches_unix_convention() {

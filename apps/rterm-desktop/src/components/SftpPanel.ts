@@ -5,6 +5,7 @@ import {
   sftpDownload,
   sftpDownloadDir,
   sftpListLocal,
+  sftpListLocalRoots,
   sftpListRemote,
   sftpListTransfers,
   sftpMkdir,
@@ -15,7 +16,7 @@ import {
   sftpUploadLocalPaths,
   type WindowDragDropPayload
 } from '../api/tauri';
-import type { SftpEntry, TransferProgress } from '../api/types';
+import type { LocalRootItem, SftpEntry, TransferProgress } from '../api/types';
 import { esc, fmtBytes, fmtRate, fmtTime, showToast } from '../utils';
 
 const FOLDER_ICO = `<svg class="ico ico-sm" style="color:var(--color-accent)" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>`;
@@ -42,6 +43,9 @@ export class SftpPanel {
   private followTimer: number | null = null;
   private lastFollowedCwd = '';
   private internalDrag: InternalDragPayload | null = null;
+  private rootMenuEl: HTMLElement | null = null;
+  private onDocPointerDown: ((e: PointerEvent) => void) | null = null;
+  private onDocKeyDown: ((e: KeyboardEvent) => void) | null = null;
   private onClose: () => void;
   private onSpeedText: (text: string) => void;
 
@@ -65,6 +69,7 @@ export class SftpPanel {
 
   public setVisible(visible: boolean): void {
     this.root.classList.toggle('collapsed', !visible);
+    if (!visible) this.closeRootMenu();
   }
 
   public async setSession(sessionId: string | null, remoteRoot = '.'): Promise<void> {
@@ -285,10 +290,132 @@ export class SftpPanel {
   }
 
   private parentDir(p: string): string {
-    const clean = p.replace(/[\\/]+$/, '');
+    const trimmed = p.trim();
+    // Windows 盘符根路径处理（如 C:\Users -> C:\，C:\ -> C:\）
+    const winMatch = /^([A-Za-z]:)(?:[\\/]+(.*))?$/.exec(trimmed);
+    if (winMatch) {
+      const drive = winMatch[1];
+      const rest = (winMatch[2] ?? '').replace(/[\\/]+$/, '');
+      if (!rest) return `${drive}\\`;
+      const idx = Math.max(rest.lastIndexOf('/'), rest.lastIndexOf('\\'));
+      if (idx < 0) return `${drive}\\`;
+      return `${drive}\\${rest.slice(0, idx)}`;
+    }
+    const clean = trimmed.replace(/[\\/]+$/, '');
+    if (!clean) return '/';
     const idx = Math.max(clean.lastIndexOf('/'), clean.lastIndexOf('\\'));
     if (idx <= 0) return '/';
     return clean.slice(0, idx);
+  }
+
+  private getLocalRootLabel(path: string): string {
+    const winDrive = /^([A-Za-z]:)/.exec(path.trim());
+    if (winDrive) return winDrive[1].toUpperCase();
+    return path.startsWith('/') ? '/' : '位置';
+  }
+
+  private closeRootMenu(): void {
+    if (this.rootMenuEl) {
+      this.rootMenuEl.remove();
+      this.rootMenuEl = null;
+    }
+    if (this.onDocPointerDown) {
+      document.removeEventListener('pointerdown', this.onDocPointerDown, true);
+      this.onDocPointerDown = null;
+    }
+    if (this.onDocKeyDown) {
+      document.removeEventListener('keydown', this.onDocKeyDown, true);
+      this.onDocKeyDown = null;
+    }
+    this.root.querySelector('#sftp-local-root-btn')?.classList.remove('open');
+  }
+
+  private async toggleRootMenu(): Promise<void> {
+    if (this.rootMenuEl) {
+      this.closeRootMenu();
+      return;
+    }
+    const btn = this.root.querySelector<HTMLButtonElement>('#sftp-local-root-btn');
+    if (!btn) return;
+
+    let roots: LocalRootItem[] = [];
+    try {
+      roots = await sftpListLocalRoots();
+    } catch (e) {
+      showToast(`读取本地磁盘列表失败：${String(e)}`);
+      return;
+    }
+    if (roots.length === 0) return;
+
+    const favorites = roots.filter((r) => r.kind === 'home' || r.kind === 'folder');
+    const drives = roots.filter((r) => r.kind === 'drive' || r.kind === 'root');
+    const currentNorm = this.localPath.replace(/[\\/]+$/, '').toLowerCase();
+    const currentDrive = /^([a-z]:)/i.exec(this.localPath)?.[1].toLowerCase() ?? '';
+
+    const renderGroup = (title: string, items: LocalRootItem[]): string => {
+      if (items.length === 0) return '';
+      return `
+        <div class="sftp-root-group-title">${esc(title)}</div>
+        ${items
+          .map((item) => {
+            const itemNorm = item.path.replace(/[\\/]+$/, '').toLowerCase();
+            const isExact = itemNorm === currentNorm;
+            const isActiveDrive =
+              item.kind === 'drive' && currentDrive !== '' && item.path.slice(0, 2).toLowerCase() === currentDrive;
+            const active = isExact || (isActiveDrive && !favorites.some((f) => f.path.replace(/[\\/]+$/, '').toLowerCase() === currentNorm));
+            return `
+              <button type="button" class="sftp-root-item ${active ? 'active' : ''}" data-root-path="${esc(item.path)}" title="${esc(item.path)}">
+                <span class="sftp-root-item-label">${esc(item.label)}</span>
+                <span class="sftp-root-item-path">${esc(item.path)}</span>
+              </button>`;
+          })
+          .join('')}`;
+    };
+
+    const menu = document.createElement('div');
+    menu.className = 'sftp-root-menu';
+    menu.innerHTML = [
+      renderGroup('常用位置', favorites),
+      favorites.length > 0 && drives.length > 0 ? '<div class="sftp-root-sep"></div>' : '',
+      renderGroup('磁盘与挂载点', drives)
+    ].join('');
+
+    document.body.appendChild(menu);
+    this.rootMenuEl = menu;
+    btn.classList.add('open');
+
+    // 根据按钮屏幕坐标定位，空间不足时自动向上弹出，避免被容器 overflow 裁切
+    const rect = btn.getBoundingClientRect();
+    const menuRect = menu.getBoundingClientRect();
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    let left = rect.left;
+    if (left + menuRect.width > vw - 8) left = Math.max(8, vw - menuRect.width - 8);
+    let top = rect.bottom + 4;
+    if (top + menuRect.height > vh - 8 && rect.top - menuRect.height - 4 >= 8) {
+      top = rect.top - menuRect.height - 4;
+    }
+    menu.style.left = `${left}px`;
+    menu.style.top = `${top}px`;
+
+    menu.querySelectorAll<HTMLButtonElement>('[data-root-path]').forEach((itemBtn) => {
+      itemBtn.addEventListener('click', () => {
+        const target = itemBtn.dataset.rootPath;
+        this.closeRootMenu();
+        if (target) void this.refreshLocal(target, true);
+      });
+    });
+
+    this.onDocPointerDown = (e: PointerEvent) => {
+      const target = e.target as Node | null;
+      if (target && (menu.contains(target) || btn.contains(target))) return;
+      this.closeRootMenu();
+    };
+    this.onDocKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') this.closeRootMenu();
+    };
+    document.addEventListener('pointerdown', this.onDocPointerDown, true);
+    document.addEventListener('keydown', this.onDocKeyDown, true);
   }
 
   private joinRemote(dir: string, name: string): string {
@@ -327,6 +454,10 @@ export class SftpPanel {
         <div class="sftp-pane" id="sftp-local-pane" data-drop-label="释放以下载到当前本地目录">
           <div class="sftp-pane-head">
             <span class="sftp-side-tag">本地</span>
+            <button class="sftp-root-btn" id="sftp-local-root-btn" type="button" title="快速切换磁盘盘符或常用目录">
+              <span id="sftp-local-root-label">位置</span>
+              <span class="sftp-root-caret">▾</span>
+            </button>
             <button class="btn ghost icon" id="sftp-local-up" style="width:22px;height:22px" title="上级目录">↑</button>
             <input class="sftp-path-input" id="sftp-local-path" type="text" title="回车跳转路径" spellcheck="false" />
           </div>
@@ -406,6 +537,10 @@ export class SftpPanel {
     }
     if (pathEl && document.activeElement !== pathEl) {
       pathEl.value = this.localPath;
+    }
+    const rootLabelEl = this.root.querySelector<HTMLElement>('#sftp-local-root-label');
+    if (rootLabelEl) {
+      rootLabelEl.textContent = this.getLocalRootLabel(this.localPath);
     }
 
     tbody.innerHTML = this.localEntries
@@ -536,6 +671,7 @@ export class SftpPanel {
       showToast(this.followTerminal ? '已开启 SFTP 跟随终端目录（需 Shell 上报 OSC 7）' : '已关闭 SFTP 跟随终端目录');
     });
 
+    this.root.querySelector('#sftp-local-root-btn')?.addEventListener('click', () => void this.toggleRootMenu());
     this.root.querySelector('#sftp-local-up')?.addEventListener('click', () => void this.refreshLocal(this.parentDir(this.localPath)));
     this.root.querySelector('#sftp-remote-up')?.addEventListener('click', () => void this.refreshRemote(this.parentDir(this.remotePath)));
 
