@@ -46,6 +46,8 @@ fn main() {
             commands::sftp_download,
             commands::sftp_upload_dir,
             commands::sftp_download_dir,
+            commands::sftp_transfer_remote_to_remote,
+            commands::sftp_transfer_remote_to_remote_dir,
             commands::sftp_upload_local_paths,
             commands::sftp_list_transfers,
             commands::sftp_cancel_transfer,

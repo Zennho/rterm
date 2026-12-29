@@ -45,7 +45,7 @@ import { HostModal } from './components/HostModal';
 import { MonitorPanel } from './components/MonitorPanel';
 import { BAUD_PRESETS, SerialModal } from './components/SerialModal';
 import { renderSettingsView } from './components/SettingsView';
-import { SftpPanel } from './components/SftpPanel';
+import { SftpPanel, type SftpSessionOption } from './components/SftpPanel';
 import { createManagedTerminal, type ManagedTerminal } from './components/TerminalView';
 import { renderTunnelsView } from './components/TunnelsView';
 import { UpdateManager, type UpdateState } from './components/UpdateManager';
@@ -257,6 +257,11 @@ class RtermApp {
         if (active?.kind === 'serial') return;
         const el = document.getElementById('sb-sftp');
         if (el) el.textContent = text;
+      },
+      async (hostId) => {
+        const host = this.hosts.find((h) => h.id === hostId);
+        if (!host) return null;
+        return this.connectToHost(host);
       }
     );
     this.hostModal = new HostModal(
@@ -266,11 +271,13 @@ class RtermApp {
         if (idx >= 0) this.hosts[idx] = saved;
         else this.hosts.unshift(saved);
         this.renderHosts();
+        this.syncSftpSessions();
         if (connectAfter) void this.connectToHost(saved);
       },
       (deletedId) => {
         this.hosts = this.hosts.filter((h) => h.id !== deletedId);
         this.renderHosts();
+        this.syncSftpSessions();
         showToast('主机已删除');
       }
     );
@@ -297,6 +304,7 @@ class RtermApp {
     // 首帧立即渲染工作台骨架，避免异步 IPC 未返回或异常导致白板
     this.applySettingsVisuals();
     this.renderHosts();
+    this.syncSftpSessions();
     this.renderTabs();
     this.renderTerminals();
     this.updateStatusbar();
@@ -367,6 +375,7 @@ class RtermApp {
       // 浏览器预览或权限受限时忽略原生拖拽监听
     });
     this.renderHosts();
+    this.syncSftpSessions();
     this.renderTabs();
     this.renderTerminals();
     this.updateStatusbar();
@@ -553,7 +562,26 @@ class RtermApp {
     document.getElementById('btn-toggle-split')?.classList.toggle('active', tab?.kind === 'ssh' && !!tab.splitTerm);
   }
 
+  /** 将当前活跃 SSH 会话与主机列表同步到 SFTP 面板（支持双栏跨服直传） */
+  private syncSftpSessions(): void {
+    const sshSessions: SftpSessionOption[] = [];
+    for (const tab of this.sessions.values()) {
+      if (tab.kind !== 'ssh') continue;
+      sshSessions.push({
+        sessionId: tab.info.sessionId,
+        hostId: tab.info.hostId,
+        hostName: tab.info.hostName,
+        username: tab.info.username,
+        host: tab.info.host,
+        port: tab.info.port,
+        remoteRoot: tab.cwd || tab.info.remoteRoot || '.'
+      });
+    }
+    this.sftp.setAvailableSessions(sshSessions, this.hosts);
+  }
+
   private async syncActiveSessionPanels(sessionId: string | null, mergeExisting = false): Promise<void> {
+    this.syncSftpSessions();
     const tab = sessionId ? (this.sessions.get(sessionId) ?? null) : null;
     this.syncWorkspaceChromeForTab(tab);
 
@@ -778,13 +806,13 @@ class RtermApp {
     });
   }
 
-  private async connectToHost(host: HostConfig): Promise<void> {
+  private async connectToHost(host: HostConfig): Promise<SessionInfo | null> {
     if (!isTauriRuntime()) {
       showToast('当前为浏览器预览模式，请通过 Tauri 原生窗口连接真实 SSH 主机');
-      return;
+      return null;
     }
     if (this.connectingTargetId !== null) {
-      return;
+      return null;
     }
     this.connectingTargetId = host.id;
 
@@ -850,9 +878,11 @@ class RtermApp {
 
       await this.syncActiveSessionPanels(info.sessionId, true);
       showToast(`已连接 ${info.hostName}（${info.authUsed}）`);
+      return info;
     } catch (e) {
       this.handshakeModal.close();
       showToast(`连接失败：${String(e)}`);
+      return null;
     } finally {
       this.connectingTargetId = null;
     }

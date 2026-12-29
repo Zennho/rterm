@@ -153,6 +153,9 @@ impl TransferManager {
         let init = TransferProgress {
             id: id.clone(),
             session_id,
+            target_session_id: None,
+            source_label: None,
+            target_label: None,
             file_name,
             local_path: local_path.display().to_string(),
             remote_path: remote_path.clone(),
@@ -254,6 +257,9 @@ impl TransferManager {
         let init = TransferProgress {
             id: id.clone(),
             session_id,
+            target_session_id: None,
+            source_label: None,
+            target_label: None,
             file_name,
             local_path: local_path.display().to_string(),
             remote_path: remote_path.clone(),
@@ -438,6 +444,306 @@ impl TransferManager {
             skipped,
         })
     }
+
+    /// 将源服务器上的单个文件直接流式传输到目标服务器（零本地临时文件，支持 BLAKE3 断点续传与限速）。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn enqueue_remote_to_remote<F>(
+        &self,
+        source_session_id: String,
+        target_session_id: String,
+        source_label: Option<String>,
+        target_label: Option<String>,
+        source_client: SftpClient,
+        target_client: SftpClient,
+        source_path: String,
+        target_path: String,
+        policy: ConflictPolicy,
+        on_progress: F,
+    ) -> RtermResult<TransferProgress>
+    where
+        F: Fn(TransferProgress) + Send + Sync + 'static,
+    {
+        let meta = source_client
+            .raw()
+            .metadata(&source_path)
+            .await
+            .map_err(|e| RtermError::Sftp(format!("无法读取源服务器文件 ({source_path})：{e}")))?;
+        if meta.is_dir() {
+            return Err(RtermError::InvalidInput(format!(
+                "源路径是目录，请使用目录跨服传输接口：{source_path}"
+            )));
+        }
+
+        if source_session_id == target_session_id {
+            let src_norm = resolve_remote_for_compare(&source_client, &source_path).await;
+            let dst_norm = resolve_remote_for_compare(&target_client, &target_path).await;
+            if src_norm == dst_norm {
+                return Err(RtermError::InvalidInput(
+                    "源路径与目标路径相同，无法覆盖自身".to_owned(),
+                ));
+            }
+        }
+
+        let total_bytes = meta.size.unwrap_or(0);
+        let source_mode = meta.permissions.map(|m| m & 0o7777);
+        let file_name = Path::new(&source_path)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| source_path.clone());
+
+        let id = Uuid::new_v4().to_string();
+        let init = TransferProgress {
+            id: id.clone(),
+            session_id: source_session_id,
+            target_session_id: Some(target_session_id),
+            source_label,
+            target_label,
+            file_name,
+            local_path: source_path.clone(),
+            remote_path: target_path.clone(),
+            direction: TransferDirection::RemoteToRemote,
+            status: TransferStatus::Pending,
+            total_bytes,
+            transferred_bytes: 0,
+            speed_bps: 0.0,
+            resumed_from_offset: 0,
+            error: None,
+        };
+
+        let handle = TaskHandle {
+            progress: Arc::new(Mutex::new(init.clone())),
+            paused: Arc::new(AtomicBool::new(false)),
+            resume_notify: Arc::new(Notify::new()),
+            cancel: CancellationToken::new(),
+        };
+        let progress_arc = Arc::clone(&handle.progress);
+        let paused_arc = Arc::clone(&handle.paused);
+        let resume_arc = Arc::clone(&handle.resume_notify);
+        let cancel = handle.cancel.clone();
+        let sem = Arc::clone(&*self.semaphore.lock().await);
+        let limit = Arc::clone(&self.speed_limit_bps);
+
+        self.tasks.lock().await.insert(id.clone(), handle);
+        self.order.lock().await.push(id);
+
+        let cb = Arc::new(on_progress);
+        cb(init.clone());
+
+        tokio::spawn(async move {
+            let _permit = tokio::select! {
+                _ = cancel.cancelled() => {
+                    update_terminal_state(&progress_arc, TransferStatus::Cancelled, None, &cb).await;
+                    return;
+                }
+                p = sem.acquire_owned() => match p {
+                    Ok(p) => p,
+                    Err(_) => return,
+                }
+            };
+
+            let res = run_remote_to_remote_task(
+                source_client,
+                target_client,
+                &source_path,
+                &target_path,
+                total_bytes,
+                source_mode,
+                policy,
+                &progress_arc,
+                &paused_arc,
+                &resume_arc,
+                &cancel,
+                &limit,
+                &cb,
+            )
+            .await;
+
+            match res {
+                Ok(()) => {
+                    update_terminal_state(&progress_arc, TransferStatus::Completed, None, &cb).await
+                }
+                Err(RtermError::Cancelled) => {
+                    update_terminal_state(&progress_arc, TransferStatus::Cancelled, None, &cb).await
+                }
+                Err(e) => {
+                    update_terminal_state(
+                        &progress_arc,
+                        TransferStatus::Failed,
+                        Some(e.to_string()),
+                        &cb,
+                    )
+                    .await
+                }
+            }
+        });
+
+        Ok(init)
+    }
+
+    /// 递归将源服务器目录直接传输到目标服务器目标目录，自动跳过符号链接以防循环。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn enqueue_remote_to_remote_dir<F>(
+        &self,
+        source_session_id: String,
+        target_session_id: String,
+        source_label: Option<String>,
+        target_label: Option<String>,
+        source_client: SftpClient,
+        target_client: SftpClient,
+        source_dir: String,
+        target_dir: String,
+        policy: ConflictPolicy,
+        on_progress: F,
+    ) -> RtermResult<DirTransferSummary>
+    where
+        F: Fn(TransferProgress) + Send + Sync + Clone + 'static,
+    {
+        let meta = source_client
+            .raw()
+            .metadata(&source_dir)
+            .await
+            .map_err(|e| RtermError::Sftp(format!("无法读取源服务器目录 ({source_dir})：{e}")))?;
+        if !meta.is_dir() {
+            return Err(RtermError::InvalidInput(format!(
+                "源路径不是远端目录：{source_dir}"
+            )));
+        }
+
+        if source_session_id == target_session_id {
+            let src_norm = resolve_remote_for_compare(&source_client, &source_dir).await;
+            let dst_norm = resolve_remote_for_compare(&target_client, &target_dir).await;
+            if is_remote_subpath(&src_norm, &dst_norm) {
+                return Err(RtermError::InvalidInput(
+                    "无法将目录传输到自身或其子目录中".to_owned(),
+                ));
+            }
+        }
+
+        let mut stack = vec![(source_dir.clone(), target_dir.clone())];
+        let mut dirs_to_create: Vec<String> = Vec::new();
+        let mut files: Vec<(String, String)> = Vec::new();
+        let mut skipped = 0usize;
+
+        while let Some((cur_src, cur_dst)) = stack.pop() {
+            dirs_to_create.push(cur_dst.clone());
+            let (_resolved, entries) = source_client.list_dir(&cur_src).await?;
+            for entry in entries {
+                if entry.is_symlink {
+                    skipped += 1;
+                    continue;
+                }
+                let next_dst = join_remote_path(&cur_dst, &entry.name);
+                if entry.is_dir {
+                    stack.push((entry.full_path, next_dst));
+                } else {
+                    files.push((entry.full_path, next_dst));
+                }
+            }
+        }
+
+        let mut created_dirs = 0usize;
+        for dir in &dirs_to_create {
+            target_client.create_dir_all(dir).await?;
+            created_dirs += 1;
+        }
+
+        let mut queued_files = 0usize;
+        for (src_file, dst_file) in files {
+            self.enqueue_remote_to_remote(
+                source_session_id.clone(),
+                target_session_id.clone(),
+                source_label.clone(),
+                target_label.clone(),
+                source_client.clone(),
+                target_client.clone(),
+                src_file,
+                dst_file,
+                policy,
+                on_progress.clone(),
+            )
+            .await?;
+            queued_files += 1;
+        }
+
+        Ok(DirTransferSummary {
+            queued_files,
+            created_dirs,
+            skipped,
+        })
+    }
+}
+
+/// 规范化远端 POSIX 路径（处理重复斜杠、`.` 与 `..`）。
+pub fn normalize_remote_path(path: &str) -> String {
+    let is_abs = path.starts_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in path.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if let Some(&last) = parts.last() {
+                    if last != ".." {
+                        parts.pop();
+                    } else if !is_abs {
+                        parts.push("..");
+                    }
+                } else if !is_abs {
+                    parts.push("..");
+                }
+            }
+            other => parts.push(other),
+        }
+    }
+    if is_abs {
+        if parts.is_empty() {
+            "/".to_owned()
+        } else {
+            format!("/{}", parts.join("/"))
+        }
+    } else if parts.is_empty() {
+        ".".to_owned()
+    } else {
+        parts.join("/")
+    }
+}
+
+/// 判断 `child` 是否等于 `parent` 或位于 `parent` 目录之下（基于规范化 POSIX 路径）。
+pub fn is_remote_subpath(parent: &str, child: &str) -> bool {
+    let p = normalize_remote_path(parent);
+    let c = normalize_remote_path(child);
+    if p == c {
+        return true;
+    }
+    if p == "/" {
+        return c.starts_with('/');
+    }
+    c.strip_prefix(&p).is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// 提取远端 POSIX 路径的父目录（若为根目录或无父目录则返回 `None`）。
+pub fn remote_parent_dir(path: &str) -> Option<String> {
+    let norm = normalize_remote_path(path);
+    if norm == "/" || norm == "." {
+        return None;
+    }
+    match norm.rfind('/') {
+        Some(0) => Some("/".to_owned()),
+        Some(idx) => Some(norm[..idx].to_owned()),
+        None => None,
+    }
+}
+
+async fn resolve_remote_for_compare(client: &SftpClient, path: &str) -> String {
+    if let Ok(canon) = client.canonicalize(path).await {
+        return normalize_remote_path(&canon);
+    }
+    if let Some(parent) = remote_parent_dir(path)
+        && let Ok(parent_canon) = client.canonicalize(&parent).await
+        && let Some(name) = Path::new(path).file_name().and_then(|n| n.to_str())
+    {
+        return normalize_remote_path(&join_remote_path(&parent_canon, name));
+    }
+    normalize_remote_path(path)
 }
 
 /// 拼接远端 POSIX 路径，确保斜杠唯一。
@@ -792,5 +1098,145 @@ where
 
     local.flush().await?;
     let _ = remote.shutdown().await;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_remote_to_remote_task<F>(
+    source_client: SftpClient,
+    target_client: SftpClient,
+    source_path: &str,
+    target_path: &str,
+    total_bytes: u64,
+    source_mode: Option<u32>,
+    policy: ConflictPolicy,
+    progress: &Arc<Mutex<TransferProgress>>,
+    paused: &AtomicBool,
+    resume_notify: &Notify,
+    cancel: &CancellationToken,
+    limit_bps: &AtomicU64,
+    cb: &Arc<F>,
+) -> RtermResult<()>
+where
+    F: Fn(TransferProgress) + Send + Sync + 'static,
+{
+    if let Some(parent) = remote_parent_dir(target_path)
+        && parent != "/"
+    {
+        target_client.create_dir_all(&parent).await?;
+    }
+
+    let src_sftp = source_client.raw();
+    let dst_sftp = target_client.raw();
+
+    let mut source = src_sftp
+        .open_with_flags(source_path, OpenFlags::READ)
+        .await
+        .map_err(|e| RtermError::Sftp(format!("打开源服务器文件失败 ({source_path})：{e}")))?;
+
+    let mut offset = 0u64;
+    if policy == ConflictPolicy::ResumeOrOverwrite
+        && let Ok(dst_meta) = dst_sftp.metadata(target_path).await
+    {
+        let existing = dst_meta.size.unwrap_or(0);
+        if existing > 0 && existing < total_bytes {
+            if let Ok(mut dst_read) = dst_sftp.open_with_flags(target_path, OpenFlags::READ).await {
+                if let (Ok(sh), Ok(dh)) = (
+                    blake3_tail_remote(&mut source, existing).await,
+                    blake3_tail_remote(&mut dst_read, existing).await,
+                ) && sh == dh
+                {
+                    offset = existing;
+                }
+                let _ = dst_read.shutdown().await;
+            }
+        }
+    }
+
+    let mut target = if offset > 0 {
+        let mut f = dst_sftp
+            .open_with_flags(target_path, OpenFlags::WRITE | OpenFlags::CREATE)
+            .await
+            .map_err(|e| RtermError::Sftp(format!("续传打开目标服务器文件失败 ({target_path})：{e}")))?;
+        f.seek(SeekFrom::Start(offset))
+            .await
+            .map_err(|e| RtermError::Sftp(format!("续传定位目标服务器偏移失败：{e}")))?;
+        source
+            .seek(SeekFrom::Start(offset))
+            .await
+            .map_err(|e| RtermError::Sftp(format!("续传定位源服务器偏移失败：{e}")))?;
+        f
+    } else {
+        source
+            .seek(SeekFrom::Start(0))
+            .await
+            .map_err(|e| RtermError::Sftp(format!("重置源服务器读取偏移失败：{e}")))?;
+        dst_sftp
+            .open_with_flags(
+                target_path,
+                OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE,
+            )
+            .await
+            .map_err(|e| RtermError::Sftp(format!("打开目标服务器文件失败 ({target_path})：{e}")))?
+    };
+
+    {
+        let mut p = progress.lock().await;
+        p.status = TransferStatus::Running;
+        p.resumed_from_offset = offset;
+        p.transferred_bytes = offset;
+        cb(p.clone());
+    }
+
+    let mut buf = vec![0u8; CHUNK_SIZE];
+    let mut transferred = offset;
+    let started = Instant::now();
+    let mut last_emit = Instant::now();
+
+    loop {
+        wait_if_paused(paused, resume_notify, cancel).await?;
+        let tick = Instant::now();
+        let n = source
+            .read(&mut buf)
+            .await
+            .map_err(|e| RtermError::Sftp(format!("读取源服务器分片失败：{e}")))?;
+        if n == 0 {
+            break;
+        }
+        target
+            .write_all(&buf[..n])
+            .await
+            .map_err(|e| RtermError::Sftp(format!("写入目标服务器分片失败：{e}")))?;
+        transferred += n as u64;
+        throttle(limit_bps, n, tick.elapsed()).await;
+
+        if last_emit.elapsed() >= Duration::from_millis(100) || transferred == total_bytes {
+            let secs = started.elapsed().as_secs_f64().max(0.001);
+            let speed = (transferred - offset) as f64 / secs;
+            let snap = {
+                let mut p = progress.lock().await;
+                p.transferred_bytes = transferred;
+                p.speed_bps = speed;
+                p.clone()
+            };
+            cb(snap);
+            last_emit = Instant::now();
+        }
+    }
+
+    target
+        .flush()
+        .await
+        .map_err(|e| RtermError::Sftp(format!("刷新目标服务器文件失败：{e}")))?;
+    target
+        .shutdown()
+        .await
+        .map_err(|e| RtermError::Sftp(format!("关闭目标服务器文件句柄失败：{e}")))?;
+    let _ = source.shutdown().await;
+
+    if let Some(mode) = source_mode {
+        let _ = target_client.chmod(target_path, mode).await;
+    }
+
     Ok(())
 }

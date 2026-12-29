@@ -81,10 +81,13 @@ export interface LocalRootItem {
 export interface TransferProgress {
   id: string;
   sessionId: string;
+  targetSessionId?: string | null;
+  sourceLabel?: string | null;
+  targetLabel?: string | null;
   fileName: string;
   localPath: string;
   remotePath: string;
-  direction: 'upload' | 'download';
+  direction: 'upload' | 'download' | 'remoteToRemote';
   status: 'pending' | 'running' | 'paused' | 'completed' | 'failed' | 'cancelled';
   totalBytes: number;
   transferredBytes: number;

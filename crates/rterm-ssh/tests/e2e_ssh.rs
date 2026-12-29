@@ -14,8 +14,8 @@ use async_trait::async_trait;
 use rterm_auth::{AuthCallback, AutoAcceptHostKeyCallback, verify_host_key};
 use rterm_core::{
     AuthChallenge, AuthFallbackChain, AuthMethod, ChallengeAnswer, ConflictPolicy, FileSecretStore,
-    HostConfig, HostKeyVerdict, MemorySecretStore, MonitorConfig, RtermResult, TransferStatus,
-    TunnelRule, TunnelType, X11ForwardConfig,
+    HostConfig, HostKeyVerdict, MemorySecretStore, MonitorConfig, RtermResult, TransferDirection,
+    TransferStatus, TunnelRule, TunnelType, X11ForwardConfig,
 };
 use rterm_sftp::TransferManager;
 use rterm_ssh::SessionManager;
@@ -275,14 +275,46 @@ fn build_x11_setup(cookie: &[u8]) -> Vec<u8> {
     b
 }
 
-/// 内存态 SFTP 服务端（用于完整验证上传、下载、断点续传、目录与权限命令）。
+/// 内存态 SFTP 服务端（用于完整验证上传、下载、断点续传、目录、跨服直传与权限命令）。
 #[derive(Default)]
 struct MemSftp {
     files: HashMap<String, Vec<u8>>,
+    dirs: HashSet<String>,
     modes: HashMap<String, u32>,
     handles: HashMap<String, String>,
-    dir_sent: bool,
+    dir_handles: HashMap<String, (String, bool)>,
     next_id: u32,
+}
+
+impl MemSftp {
+    fn norm_path(p: &str) -> String {
+        let trimmed = p.trim_end_matches('/');
+        if trimmed.is_empty() {
+            "/".to_owned()
+        } else {
+            trimmed.to_owned()
+        }
+    }
+
+    fn parent_of(p: &str) -> String {
+        let n = Self::norm_path(p);
+        if n == "/" {
+            return "/".to_owned();
+        }
+        match n.rfind('/') {
+            Some(0) => "/".to_owned(),
+            Some(i) => n[..i].to_owned(),
+            None => "/".to_owned(),
+        }
+    }
+
+    fn basename_of(p: &str) -> String {
+        let n = Self::norm_path(p);
+        match n.rfind('/') {
+            Some(i) => n[i + 1..].to_owned(),
+            None => n,
+        }
+    }
 }
 
 impl russh_sftp::server::Handler for MemSftp {
@@ -297,12 +329,14 @@ impl russh_sftp::server::Handler for MemSftp {
         _version: u32,
         _extensions: HashMap<String, String>,
     ) -> Result<Version, Self::Error> {
+        self.dirs.insert("/".to_owned());
         Ok(Version::new())
     }
 
     async fn close(&mut self, id: u32, handle: SftpHandle) -> Result<Status, Self::Error> {
         let key = String::from_utf8_lossy(handle.as_bytes()).into_owned();
         self.handles.remove(&key);
+        self.dir_handles.remove(&key);
         Ok(Status {
             id,
             status_code: StatusCode::Ok,
@@ -314,42 +348,84 @@ impl russh_sftp::server::Handler for MemSftp {
     async fn realpath(&mut self, id: u32, path: SftpString) -> Result<Name, Self::Error> {
         Ok(Name {
             id,
-            files: vec![File::new(path.to_string(), FileAttributes::dummy())],
+            files: vec![File::new(Self::norm_path(&path.to_string()), FileAttributes::dummy())],
         })
     }
 
-    async fn opendir(&mut self, id: u32, _path: SftpString) -> Result<SftpProtoHandle, Self::Error> {
-        self.dir_sent = false;
+    async fn mkdir(
+        &mut self,
+        id: u32,
+        path: SftpString,
+        _attrs: FileAttributes,
+    ) -> Result<Status, Self::Error> {
+        let p = Self::norm_path(&path.to_string());
+        self.dirs.insert(p);
+        Ok(Status {
+            id,
+            status_code: StatusCode::Ok,
+            error_message: "Ok".into(),
+            language_tag: "en-US".into(),
+        })
+    }
+
+    async fn opendir(&mut self, id: u32, path: SftpString) -> Result<SftpProtoHandle, Self::Error> {
+        let dir = Self::norm_path(&path.to_string());
+        self.next_id += 1;
+        let hid = format!("dir-{}", self.next_id);
+        self.dir_handles.insert(hid.clone(), (dir, false));
         Ok(SftpProtoHandle {
             id,
-            handle: SftpHandle::from("dir-0"),
+            handle: SftpHandle::from(hid),
         })
     }
 
-    async fn readdir(&mut self, id: u32, _handle: SftpHandle) -> Result<Name, Self::Error> {
-        if self.dir_sent {
+    async fn readdir(&mut self, id: u32, handle: SftpHandle) -> Result<Name, Self::Error> {
+        let hkey = String::from_utf8_lossy(handle.as_bytes()).into_owned();
+        let (dir, sent) = self
+            .dir_handles
+            .get_mut(&hkey)
+            .ok_or(StatusCode::Failure)?;
+        if *sent {
             return Err(StatusCode::Eof);
         }
-        self.dir_sent = true;
-        let files = self
-            .files
-            .iter()
-            .map(|(k, v)| {
+        *sent = true;
+        let target_dir = dir.clone();
+
+        let mut files = Vec::new();
+        for d in &self.dirs {
+            if d == "/" || d == &target_dir {
+                continue;
+            }
+            if Self::parent_of(d) == target_dir {
+                let mut attr = FileAttributes::dummy();
+                attr.size = Some(0);
+                attr.permissions = Some(0o040755);
+                files.push(File::new(Self::basename_of(d), attr));
+            }
+        }
+        for (k, v) in &self.files {
+            if Self::parent_of(k) == target_dir {
                 let mut attr = FileAttributes::dummy();
                 attr.size = Some(v.len() as u64);
-                attr.permissions = Some(*self.modes.get(k).unwrap_or(&0o644));
-                File::new(k.trim_start_matches('/').to_owned(), attr)
-            })
-            .collect();
+                attr.permissions = Some(0o100000 | (*self.modes.get(k).unwrap_or(&0o644) & 0o7777));
+                files.push(File::new(Self::basename_of(k), attr));
+            }
+        }
         Ok(Name { id, files })
     }
 
     async fn stat(&mut self, id: u32, path: SftpString) -> Result<Attrs, Self::Error> {
-        let p = path.to_string();
+        let p = Self::norm_path(&path.to_string());
+        if self.dirs.contains(&p) {
+            let mut attrs = FileAttributes::empty();
+            attrs.size = Some(0);
+            attrs.permissions = Some(0o040755);
+            return Ok(Attrs { id, attrs });
+        }
         let data = self.files.get(&p).ok_or(StatusCode::NoSuchFile)?;
         let mut attrs = FileAttributes::empty();
         attrs.size = Some(data.len() as u64);
-        attrs.permissions = Some(*self.modes.get(&p).unwrap_or(&0o644));
+        attrs.permissions = Some(0o100000 | (*self.modes.get(&p).unwrap_or(&0o644) & 0o7777));
         Ok(Attrs { id, attrs })
     }
 
@@ -360,7 +436,7 @@ impl russh_sftp::server::Handler for MemSftp {
         attrs: FileAttributes,
     ) -> Result<Status, Self::Error> {
         if let Some(m) = attrs.permissions {
-            self.modes.insert(path.to_string(), m);
+            self.modes.insert(Self::norm_path(&path.to_string()), m & 0o7777);
         }
         Ok(Status {
             id,
@@ -377,7 +453,7 @@ impl russh_sftp::server::Handler for MemSftp {
         pflags: OpenFlags,
         _attrs: FileAttributes,
     ) -> Result<SftpProtoHandle, Self::Error> {
-        let name = filename.to_string();
+        let name = Self::norm_path(&filename.to_string());
         if pflags.contains(OpenFlags::TRUNCATE) || !self.files.contains_key(&name) {
             if pflags.contains(OpenFlags::CREATE) || pflags.contains(OpenFlags::TRUNCATE) {
                 self.files.insert(name.clone(), Vec::new());
@@ -1138,4 +1214,323 @@ async fn e2e_file_secret_store_remembers_password_across_restarts() {
         err_ns2.is_err(),
         "未勾选保存密码时，重启后无密码回调应触发认证取消/失败"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_cross_server_sftp_direct_transfer_resume_and_dir() {
+    let tmp = tempfile::tempdir().unwrap();
+    let kh_path = tmp.path().join("known_hosts");
+
+    let client_key = PrivateKey::random(&mut safe_rng(), Algorithm::Ed25519).unwrap();
+    let (addr_a, _hk_a, _) =
+        spawn_test_server(client_key.public_key().clone(), None, Arc::new(AtomicBool::new(false)))
+            .await;
+    let (addr_b, _hk_b, _) =
+        spawn_test_server(client_key.public_key().clone(), None, Arc::new(AtomicBool::new(false)))
+            .await;
+
+    let make_host = |id: &str, name: &str, port: u16| HostConfig {
+        id: id.into(),
+        name: name.into(),
+        group: "cross-test".into(),
+        host: "127.0.0.1".into(),
+        port,
+        username: "ops".into(),
+        auth_chain: AuthFallbackChain {
+            methods: vec![AuthMethod::Password {
+                credential_ref: None,
+                save_to_keyring: false,
+            }],
+            stop_on_cancel: true,
+        },
+        proxy_jump: None,
+        x11: X11ForwardConfig::default(),
+        monitor: MonitorConfig {
+            enabled: false,
+            interval_secs: 5,
+        },
+        remote_root: Some("/".into()),
+        keepalive_secs: 30,
+    };
+
+    let host_a = make_host("host-a", "server-alpha", addr_a.port());
+    let host_b = make_host("host-b", "server-beta", addr_b.port());
+    let all_hosts = vec![host_a.clone(), host_b.clone()];
+
+    let manager = SessionManager::with_known_hosts(kh_path);
+    let secrets: Arc<dyn rterm_core::SecretStore> = Arc::new(MemorySecretStore::new());
+    let cb = || {
+        Arc::new(AutoAcceptHostKeyCallback {
+            trust_unknown: true,
+            password: Some("rterm-pass".into()),
+            otp_responses: vec![],
+        })
+    };
+
+    let info_a = manager
+        .connect_host(host_a, &all_hosts, Arc::clone(&secrets), cb(), |_| {}, |_, _, _| {}, 80, 24, None)
+        .await
+        .expect("连接 server-alpha 应成功");
+    let info_b = manager
+        .connect_host(host_b, &all_hosts, Arc::clone(&secrets), cb(), |_| {}, |_, _, _| {}, 80, 24, None)
+        .await
+        .expect("连接 server-beta 应成功");
+
+    let sftp_a = manager.get_or_open_sftp(&info_a.session_id).await.unwrap();
+    let sftp_b = manager.get_or_open_sftp(&info_b.session_id).await.unwrap();
+    let tm = TransferManager::new(3, 0);
+
+    // 1. 先向 server-alpha 上传一个 220 KiB 测试文件并设置权限 0o750
+    let payload: Vec<u8> = (0..(220 * 1024)).map(|i| ((i * 31 + 7) % 251) as u8).collect();
+    let local_seed = tmp.path().join("seed.bin");
+    std::fs::write(&local_seed, &payload).unwrap();
+    let seed_up = tm
+        .enqueue_upload(
+            info_a.session_id.clone(),
+            sftp_a.clone(),
+            local_seed,
+            "/release.bin".into(),
+            ConflictPolicy::Overwrite,
+            |_| {},
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        tm.list_transfers()
+            .await
+            .into_iter()
+            .find(|t| t.id == seed_up.id)
+            .unwrap()
+            .status,
+        TransferStatus::Completed
+    );
+    sftp_a.chmod("/release.bin", 0o750).await.unwrap();
+
+    // 2. 跨服务器直传：server-alpha:/release.bin -> server-beta:/deploy/release.bin
+    let cross = tm
+        .enqueue_remote_to_remote(
+            info_a.session_id.clone(),
+            info_b.session_id.clone(),
+            Some("server-alpha".into()),
+            Some("server-beta".into()),
+            sftp_a.clone(),
+            sftp_b.clone(),
+            "/release.bin".into(),
+            "/deploy/release.bin".into(),
+            ConflictPolicy::ResumeOrOverwrite,
+            |_| {},
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(450)).await;
+
+    let cross_snap = tm
+        .list_transfers()
+        .await
+        .into_iter()
+        .find(|t| t.id == cross.id)
+        .unwrap();
+    assert_eq!(cross_snap.direction, TransferDirection::RemoteToRemote);
+    assert_eq!(cross_snap.status, TransferStatus::Completed);
+    assert_eq!(cross_snap.target_session_id.as_deref(), Some(info_b.session_id.as_str()));
+    assert_eq!(cross_snap.source_label.as_deref(), Some("server-alpha"));
+    assert_eq!(cross_snap.target_label.as_deref(), Some("server-beta"));
+    assert_eq!(cross_snap.transferred_bytes, payload.len() as u64);
+
+    // 验证目标服务器权限保留与字节完全一致
+    let (_root_b, deploy_entries) = sftp_b.list_dir("/deploy").await.unwrap();
+    assert!(
+        deploy_entries
+            .iter()
+            .any(|e| e.name == "release.bin" && e.mode == 0o750 && e.size == payload.len() as u64)
+    );
+    let verify_file = tmp.path().join("from_beta.bin");
+    let dl_verify = tm
+        .enqueue_download(
+            info_b.session_id.clone(),
+            sftp_b.clone(),
+            "/deploy/release.bin".into(),
+            verify_file.clone(),
+            ConflictPolicy::Overwrite,
+            |_| {},
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        tm.list_transfers()
+            .await
+            .into_iter()
+            .find(|t| t.id == dl_verify.id)
+            .unwrap()
+            .status,
+        TransferStatus::Completed
+    );
+    assert_eq!(std::fs::read(&verify_file).unwrap(), payload);
+
+    // 3. 验证跨服务器 BLAKE3 尾部校验断点续传
+    let partial_prefix = tmp.path().join("partial_prefix.bin");
+    let resume_offset = 100 * 1024;
+    std::fs::write(&partial_prefix, &payload[..resume_offset]).unwrap();
+    let seed_partial = tm
+        .enqueue_upload(
+            info_b.session_id.clone(),
+            sftp_b.clone(),
+            partial_prefix,
+            "/resume_target.bin".into(),
+            ConflictPolicy::Overwrite,
+            |_| {},
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        tm.list_transfers()
+            .await
+            .into_iter()
+            .find(|t| t.id == seed_partial.id)
+            .unwrap()
+            .status,
+        TransferStatus::Completed
+    );
+
+    let cross_resume = tm
+        .enqueue_remote_to_remote(
+            info_a.session_id.clone(),
+            info_b.session_id.clone(),
+            Some("server-alpha".into()),
+            Some("server-beta".into()),
+            sftp_a.clone(),
+            sftp_b.clone(),
+            "/release.bin".into(),
+            "/resume_target.bin".into(),
+            ConflictPolicy::ResumeOrOverwrite,
+            |_| {},
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(450)).await;
+    let resume_snap = tm
+        .list_transfers()
+        .await
+        .into_iter()
+        .find(|t| t.id == cross_resume.id)
+        .unwrap();
+    assert_eq!(resume_snap.status, TransferStatus::Completed);
+    assert_eq!(resume_snap.resumed_from_offset, resume_offset as u64);
+
+    let verify_resumed = tmp.path().join("from_beta_resumed.bin");
+    let dl_resumed = tm
+        .enqueue_download(
+            info_b.session_id.clone(),
+            sftp_b.clone(),
+            "/resume_target.bin".into(),
+            verify_resumed.clone(),
+            ConflictPolicy::Overwrite,
+            |_| {},
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        tm.list_transfers()
+            .await
+            .into_iter()
+            .find(|t| t.id == dl_resumed.id)
+            .unwrap()
+            .status,
+        TransferStatus::Completed
+    );
+    assert_eq!(std::fs::read(&verify_resumed).unwrap(), payload);
+
+    // 4. 验证跨服务器递归目录直传：server-alpha:/pkg -> server-beta:/synced_pkg
+    sftp_a.create_dir_all("/pkg/nested").await.unwrap();
+    let f1 = tmp.path().join("f1.txt");
+    let f2 = tmp.path().join("f2.txt");
+    std::fs::write(&f1, b"alpha-root-config").unwrap();
+    std::fs::write(&f2, b"alpha-nested-payload").unwrap();
+    tm.enqueue_upload(
+        info_a.session_id.clone(),
+        sftp_a.clone(),
+        f1,
+        "/pkg/config.toml".into(),
+        ConflictPolicy::Overwrite,
+        |_| {},
+    )
+    .await
+    .unwrap();
+    tm.enqueue_upload(
+        info_a.session_id.clone(),
+        sftp_a.clone(),
+        f2,
+        "/pkg/nested/data.txt".into(),
+        ConflictPolicy::Overwrite,
+        |_| {},
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let summary = tm
+        .enqueue_remote_to_remote_dir(
+            info_a.session_id.clone(),
+            info_b.session_id.clone(),
+            Some("server-alpha".into()),
+            Some("server-beta".into()),
+            sftp_a.clone(),
+            sftp_b.clone(),
+            "/pkg".into(),
+            "/synced_pkg".into(),
+            ConflictPolicy::ResumeOrOverwrite,
+            |_| {},
+        )
+        .await
+        .unwrap();
+    assert_eq!(summary.queued_files, 2);
+    assert_eq!(summary.created_dirs, 2);
+    assert_eq!(summary.skipped, 0);
+    tokio::time::sleep(Duration::from_millis(450)).await;
+
+    let (_, synced_root) = sftp_b.list_dir("/synced_pkg").await.unwrap();
+    assert!(synced_root.iter().any(|e| e.name == "config.toml" && !e.is_dir));
+    assert!(synced_root.iter().any(|e| e.name == "nested" && e.is_dir));
+    let (_, synced_nested) = sftp_b.list_dir("/synced_pkg/nested").await.unwrap();
+    assert!(synced_nested.iter().any(|e| e.name == "data.txt" && !e.is_dir));
+
+    // 5. 验证同服务器防自覆盖与防目录自嵌套保护
+    let self_file_err = tm
+        .enqueue_remote_to_remote(
+            info_a.session_id.clone(),
+            info_a.session_id.clone(),
+            None,
+            None,
+            sftp_a.clone(),
+            sftp_a.clone(),
+            "/release.bin".into(),
+            "/release.bin".into(),
+            ConflictPolicy::ResumeOrOverwrite,
+            |_| {},
+        )
+        .await;
+    assert!(self_file_err.is_err(), "同服务器同路径应拒绝自覆盖");
+
+    let self_dir_err = tm
+        .enqueue_remote_to_remote_dir(
+            info_a.session_id.clone(),
+            info_a.session_id.clone(),
+            None,
+            None,
+            sftp_a.clone(),
+            sftp_a.clone(),
+            "/pkg".into(),
+            "/pkg/nested/copy".into(),
+            ConflictPolicy::ResumeOrOverwrite,
+            |_| {},
+        )
+        .await;
+    assert!(self_dir_err.is_err(), "同服务器目录嵌套自身子目录应被拒绝");
+
+    manager.disconnect(&info_a.session_id).await.unwrap();
+    manager.disconnect(&info_b.session_id).await.unwrap();
 }

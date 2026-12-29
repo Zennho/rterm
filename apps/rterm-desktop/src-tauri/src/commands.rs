@@ -584,6 +584,74 @@ pub async fn sftp_download_dir(
         .await
 }
 
+/// 跨服务器直传单个文件（源服务器 SFTP 直接流式写入目标服务器 SFTP，零本地临时文件）。
+#[tauri::command]
+pub async fn sftp_transfer_remote_to_remote(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    source_session_id: String,
+    target_session_id: String,
+    source_path: String,
+    target_path: String,
+) -> RtermResult<TransferProgress> {
+    let source_session = state.sessions.get_session(&source_session_id).await?;
+    let target_session = state.sessions.get_session(&target_session_id).await?;
+    let source_client = state.sessions.get_or_open_sftp(&source_session_id).await?;
+    let target_client = state.sessions.get_or_open_sftp(&target_session_id).await?;
+
+    state
+        .transfers
+        .enqueue_remote_to_remote(
+            source_session_id,
+            target_session_id,
+            Some(source_session.info.host_name.clone()),
+            Some(target_session.info.host_name.clone()),
+            source_client,
+            target_client,
+            source_path,
+            target_path,
+            ConflictPolicy::ResumeOrOverwrite,
+            move |progress| {
+                let _ = app.emit("rterm://event", SessionEvent::TransferUpdated { progress });
+            },
+        )
+        .await
+}
+
+/// 跨服务器递归直传目录（保留目录结构并自动跳过符号链接）。
+#[tauri::command]
+pub async fn sftp_transfer_remote_to_remote_dir(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    source_session_id: String,
+    target_session_id: String,
+    source_path: String,
+    target_path: String,
+) -> RtermResult<DirTransferSummary> {
+    let source_session = state.sessions.get_session(&source_session_id).await?;
+    let target_session = state.sessions.get_session(&target_session_id).await?;
+    let source_client = state.sessions.get_or_open_sftp(&source_session_id).await?;
+    let target_client = state.sessions.get_or_open_sftp(&target_session_id).await?;
+
+    state
+        .transfers
+        .enqueue_remote_to_remote_dir(
+            source_session_id,
+            target_session_id,
+            Some(source_session.info.host_name.clone()),
+            Some(target_session.info.host_name.clone()),
+            source_client,
+            target_client,
+            source_path,
+            target_path,
+            ConflictPolicy::ResumeOrOverwrite,
+            move |progress| {
+                let _ = app.emit("rterm://event", SessionEvent::TransferUpdated { progress });
+            },
+        )
+        .await
+}
+
 /// 批量上传拖拽进 SFTP 面板的本地路径（自动区分文件与目录并递归入队）。
 #[tauri::command]
 pub async fn sftp_upload_local_paths(

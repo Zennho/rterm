@@ -2,6 +2,13 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 规范与语义化版本控制（SemVer）。
 
+## [0.1.7] - 2026-12-29
+
+### 新增与优化 (Added & Changed)
+- **跨服务器 SFTP 文件与目录直传引擎**：`rterm-core` 新增 `TransferDirection::RemoteToRemote` 及源/目标服务器标签元数据；`rterm-sftp` 新增 `enqueue_remote_to_remote` 与 `enqueue_remote_to_remote_dir`，支持从源服务器 SFTP 通道直接内存流式写入目标服务器 SFTP 通道（零本地临时文件），原生继承并发信号量控制、全局限速、暂停/恢复/取消、BLAKE3 尾部 64 KiB 校验断点续传、Unix 权限保留、自动跳过符号链接防循环，以及同服务器防自覆盖/防目录自嵌套校验。
+- **双栏跨服工作台与快捷「跨服发送」**：新增 `sftp_transfer_remote_to_remote` 与 `sftp_transfer_remote_to_remote_dir` Tauri IPC 命令；SFTP 双栏左右面板均支持随时切换为任意已连接 SSH 服务器（左栏支持在「本地目录」与「远端服务器」之间一键切换，并支持从下拉菜单直接连接其他已保存主机），实现两台服务器间并排浏览、跨栏拖拽与 `→`/`←` 双向直传；顶栏新增「跨服发送」弹窗，支持指定目标服务器、目录与重命名；传输队列新增 `⇄` 跨服路由标识与完成后目标面板自动刷新。
+- **测试覆盖**：新增 `rterm-sftp` 远端路径规范化与子路径守卫单测，以及 `rterm-ssh` 双真实 `russh` 服务端端到端跨服直传、BLAKE3 断点续传、递归目录传输与防自覆盖集成测试。
+
 ## [0.1.6] - 2026-12-28
 
 ### 新增与优化 (Added & Changed)

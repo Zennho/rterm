@@ -2,7 +2,10 @@ pub mod client;
 pub mod transfer;
 
 pub use client::{SftpClient, format_mode, list_local_dir, strip_windows_verbatim};
-pub use transfer::{TransferManager, collect_local_tree, join_remote_path};
+pub use transfer::{
+    TransferManager, collect_local_tree, is_remote_subpath, join_remote_path,
+    normalize_remote_path, remote_parent_dir,
+};
 
 #[cfg(test)]
 mod tests {
@@ -65,5 +68,21 @@ mod tests {
         assert_eq!(join_remote_path("/tmp/", "a.txt"), "/tmp/a.txt");
         assert_eq!(join_remote_path("/tmp", "/a.txt"), "/tmp/a.txt");
         assert_eq!(join_remote_path("/", "a.txt"), "/a.txt");
+    }
+
+    #[test]
+    fn remote_path_helpers_normalize_and_guard_subpaths() {
+        assert_eq!(normalize_remote_path("/var/log//nginx/../app/./"), "/var/log/app");
+        assert_eq!(normalize_remote_path("/"), "/");
+        assert_eq!(normalize_remote_path("a/b/../c"), "a/c");
+
+        assert!(is_remote_subpath("/var/app", "/var/app"));
+        assert!(is_remote_subpath("/var/app", "/var/app/sub/file"));
+        assert!(!is_remote_subpath("/var/app", "/var/app2/file"));
+        assert!(is_remote_subpath("/", "/tmp/a"));
+
+        assert_eq!(remote_parent_dir("/var/log/app.tar.gz"), Some("/var/log".to_owned()));
+        assert_eq!(remote_parent_dir("/app.tar.gz"), Some("/".to_owned()));
+        assert_eq!(remote_parent_dir("/"), None);
     }
 }

@@ -267,6 +267,7 @@ pub struct SftpEntry {
 pub enum TransferDirection {
     Upload,
     Download,
+    RemoteToRemote,
 }
 
 /// 传输任务状态。
@@ -298,6 +299,15 @@ pub enum ConflictPolicy {
 pub struct TransferProgress {
     pub id: String,
     pub session_id: String,
+    /// 跨服务器直传时的目标会话 ID（本地上传/下载时为空）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_session_id: Option<String>,
+    /// 跨服务器直传时的源服务器展示名称。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_label: Option<String>,
+    /// 跨服务器直传时的目标服务器展示名称。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_label: Option<String>,
     pub file_name: String,
     pub local_path: String,
     pub remote_path: String,

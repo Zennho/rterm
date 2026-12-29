@@ -201,6 +201,34 @@ export async function sftpDownloadDir(
   return invoke<DirTransferSummary>('sftp_download_dir', { sessionId, remotePath, localPath });
 }
 
+export async function sftpTransferRemoteToRemote(
+  sourceSessionId: string,
+  targetSessionId: string,
+  sourcePath: string,
+  targetPath: string
+): Promise<TransferProgress> {
+  return invoke<TransferProgress>('sftp_transfer_remote_to_remote', {
+    sourceSessionId,
+    targetSessionId,
+    sourcePath,
+    targetPath
+  });
+}
+
+export async function sftpTransferRemoteToRemoteDir(
+  sourceSessionId: string,
+  targetSessionId: string,
+  sourcePath: string,
+  targetPath: string
+): Promise<DirTransferSummary> {
+  return invoke<DirTransferSummary>('sftp_transfer_remote_to_remote_dir', {
+    sourceSessionId,
+    targetSessionId,
+    sourcePath,
+    targetPath
+  });
+}
+
 export async function sftpUploadLocalPaths(
   sessionId: string,
   localPaths: string[],
