@@ -18,7 +18,6 @@ import {
   openSplitPty,
   serialConnect,
   serialDisconnect,
-  serialListPorts,
   serialListProfiles,
   serialSendBreak,
   serialSetBaudRate,
@@ -44,6 +43,7 @@ import type {
   SessionInfo,
   TunnelRule
 } from './api/types';
+import { ConnectionModal } from './components/ConnectionModal';
 import { HandshakeModal } from './components/HandshakeModal';
 import { HostModal } from './components/HostModal';
 import { MonitorPanel } from './components/MonitorPanel';
@@ -237,13 +237,13 @@ class RtermApp {
   private connectingTargetId: string | null = null;
   private sftpOpen = true;
   private monitorOpen = true;
-  private x11ActiveCount = 0;
   private activeTunnelCount = 0;
   private currentView: 'workspace' | 'vault' | 'tunnels' | 'settings' = 'workspace';
   private statusbarTimer: number | null = null;
 
   private monitor: MonitorPanel;
   private sftp: SftpPanel;
+  private connectionModal: ConnectionModal;
   private hostModal: HostModal;
   private serialModal: SerialModal;
   private tunnelModal: TunnelModal;
@@ -277,6 +277,28 @@ class RtermApp {
         return this.connectToHost(host);
       }
     );
+    this.connectionModal = new ConnectionModal(document.getElementById('modal-connection')!, {
+      getHosts: () => this.hosts,
+      getLocalShells: () => this.localShells,
+      onHostSaved: (saved, connectAfter) => {
+        const idx = this.hosts.findIndex((h) => h.id === saved.id);
+        if (idx >= 0) this.hosts[idx] = saved;
+        else this.hosts.unshift(saved);
+        this.renderHosts();
+        this.syncSftpSessions();
+        if (connectAfter) void this.connectToHost(saved);
+      },
+      onSerialSaved: (saved, connectAfter) => {
+        const idx = this.serialProfiles.findIndex((p) => p.id === saved.id);
+        if (idx >= 0) this.serialProfiles[idx] = saved;
+        else this.serialProfiles.unshift(saved);
+        this.renderHosts();
+        if (connectAfter) void this.connectToSerial(saved);
+      },
+      onOpenLocal: (shellPath, cwd) => {
+        void this.openLocalTerminal(shellPath, cwd);
+      }
+    });
     this.hostModal = new HostModal(
       document.getElementById('modal-host')!,
       (saved, connectAfter) => {
@@ -387,7 +409,7 @@ class RtermApp {
     const localVal = document.getElementById('env-local-val');
     if (localVal) {
       const defName = env.defaultShell ?? this.localShells[0]?.name;
-      localVal.textContent = defName ? `${defName} · 启动` : '点击启动';
+      localVal.textContent = defName ? `${defName} · 就绪` : '已就绪';
     }
 
     this.updateSerialEnvBadge(env.serialPortCount);
@@ -416,16 +438,6 @@ class RtermApp {
     if (val) {
       val.textContent = count > 0 ? `${count} 个可用` : '未检测到';
       val.className = `env-val ${count > 0 ? '' : 'warn'}`;
-    }
-  }
-
-  private async refreshSerialEnvCount(): Promise<void> {
-    if (!isTauriRuntime()) return;
-    try {
-      const list = await serialListPorts();
-      this.updateSerialEnvBadge(list.length);
-    } catch {
-      // 刷新失败保留原显示
     }
   }
 
@@ -539,13 +551,6 @@ class RtermApp {
       this.monitor.setError(evt.sessionId, evt.message);
     } else if (evt.event === 'transferUpdated') {
       this.sftp.upsertTransfer(evt.progress);
-    } else if (evt.event === 'x11ChannelOpened') {
-      this.x11ActiveCount++;
-      this.updateX11Badge();
-      showToast(`X11 反向通道已建立：${evt.stats.hostName} (${evt.stats.display})`);
-    } else if (evt.event === 'x11ChannelClosed') {
-      this.x11ActiveCount = Math.max(0, this.x11ActiveCount - 1);
-      this.updateX11Badge();
     } else if (evt.event === 'disconnected') {
       const tab = this.sessions.get(evt.sessionId);
       if (!tab) return;
@@ -678,10 +683,10 @@ class RtermApp {
     this.activeTunnelCount = count;
     const label = document.getElementById('tunnel-pill-label');
     const pill = document.getElementById('btn-tunnel-status');
-    const badge = document.getElementById('rail-x11-badge');
+    const badge = document.getElementById('rail-tunnel-badge');
     if (label) label.textContent = `隧道 · ${count}`;
     pill?.classList.toggle('pulsing', count > 0);
-    if (badge) badge.style.display = this.x11ActiveCount > 0 || this.activeTunnelCount > 0 ? 'block' : 'none';
+    if (badge) badge.style.display = this.activeTunnelCount > 0 ? 'block' : 'none';
   }
 
   private async refreshTunnelBadge(): Promise<void> {
@@ -704,19 +709,8 @@ class RtermApp {
         if (!host) return null;
         return this.connectToHost(host, { switchToWorkspace: false });
       },
-      onStatsChanged: (activeTunnels) => this.updateTunnelBadge(activeTunnels),
-      onX11Changed: () => this.updateX11Badge()
+      onStatsChanged: (activeTunnels) => this.updateTunnelBadge(activeTunnels)
     });
-  }
-
-  private updateX11Badge(): void {
-    const label = document.getElementById('x11-pill-label');
-    const pill = document.getElementById('btn-x11-status');
-    const badge = document.getElementById('rail-x11-badge');
-    if (label) label.textContent = `X11 · ${this.x11ActiveCount}`;
-    pill?.classList.toggle('pulsing', this.x11ActiveCount > 0);
-    if (badge) badge.style.display = this.x11ActiveCount > 0 || this.activeTunnelCount > 0 ? 'block' : 'none';
-    this.updateStatusbar();
   }
 
   private setView(view: 'workspace' | 'vault' | 'tunnels' | 'settings'): void {
@@ -799,7 +793,7 @@ class RtermApp {
     if (filteredHosts.length === 0 && filteredSerials.length === 0) {
       listEl.innerHTML = `
         <div style="padding:24px 12px;text-align:center;color:var(--color-muted);font-size:12px;line-height:1.6">
-          ${totalAssets === 0 ? '暂无连接<br/>点击「+ 主机」或「+ 串口」添加会话' : '未匹配到连接配置'}
+          ${totalAssets === 0 ? '暂无连接<br/>点击顶部「+ 新建连接」添加' : '未匹配到连接配置'}
         </div>`;
       return;
     }
@@ -1730,11 +1724,6 @@ class RtermApp {
     const pane = document.createElement('div');
     pane.className = 'term-pane';
 
-    const shellOptions =
-      this.localShells.length > 0
-        ? this.localShells
-        : [{ id: tab.info.shellPath, name: tab.info.shellName, path: tab.info.shellPath, isDefault: true }];
-
     const head = document.createElement('div');
     head.className = 'term-header';
     head.innerHTML = `
@@ -1745,10 +1734,6 @@ class RtermApp {
         <button class="term-cwd-pill" id="local-cwd-pill" title="当前目录：${esc(tab.cwd)}（点击同步 SFTP 本地目录）">${esc(tab.cwd)}</button>
       </div>
       <div class="term-header-right">
-        <select class="term-baud-select" id="local-shell-new-sel" title="使用指定 Shell 新建标签">
-          <option value="">新建 Shell…</option>
-          ${shellOptions.map((s) => `<option value="${esc(s.path)}">${esc(s.name)}</option>`).join('')}
-        </select>
         <button class="term-cmd-chip" id="local-btn-search" title="搜索输出 (⌘F)">搜索</button>
         <button class="term-cmd-chip" id="local-btn-clear" title="清空终端显示">清屏</button>
         ${tab.connected ? '' : `<button class="term-cmd-chip" id="local-btn-restart" title="重新启动 Shell">重启</button>`}
@@ -1765,12 +1750,6 @@ class RtermApp {
     head.querySelector('#local-cwd-pill')?.addEventListener('click', () => {
       void this.sftp.navigateLocal(tab.cwd);
       showToast(`已同步 SFTP 本地目录：${tab.cwd}`);
-    });
-    head.querySelector<HTMLSelectElement>('#local-shell-new-sel')?.addEventListener('change', (e) => {
-      const sel = e.target as HTMLSelectElement;
-      const chosen = sel.value;
-      sel.value = '';
-      if (chosen) void this.openLocalTerminal(chosen, tab.cwd);
     });
     head.querySelector('#local-btn-search')?.addEventListener('click', () => {
       tab.mainTerm.openSearch();
@@ -1795,19 +1774,10 @@ class RtermApp {
         <div class="empty-state">
           <div class="brand-glyph" style="width:42px;height:42px;font-size:18px;border-radius:10px">&gt;_</div>
           <div class="empty-state-title">欢迎使用 rterm</div>
-          <div class="empty-state-desc">纯 Rust 异步内核（russh 0.67 + russh-sftp 4.0 + serialport + portable-pty），原生整合 6 类 SSH 认证回退链、安全 X11 转发代理、BLAKE3 断点续传 SFTP、实时性能监控、跨平台串口与本地终端。</div>
-          <div style="display:flex;gap:8px;margin-top:4px;flex-wrap:wrap;justify-content:center">
-            <button class="btn primary" id="empty-new-host">+ 新建 SSH 主机连接</button>
-            <button class="btn" id="empty-new-local">+ 打开本地终端</button>
-            <button class="btn" id="empty-new-serial">+ 打开串口终端</button>
-            <button class="btn" id="empty-open-vault">打开密钥库 (Vault)</button>
-          </div>
+          <div class="empty-state-desc">纯 Rust 异步内核（russh 0.67 + russh-sftp 4.0 + serialport + portable-pty），原生整合 6 类 SSH 认证回退链、透明 X11 转发、BLAKE3 断点续传 SFTP、实时性能监控、跨平台串口与本地终端。</div>
+          <div class="empty-state-hint">点击顶部「<strong>+ 新建连接</strong>」创建 SSH 主机、本地终端或串口连接，或从左侧资产栏点击已有连接。</div>
           ${!isTauriRuntime() ? '<div class="badge warn" style="margin-top:6px">浏览器预览模式：请在 Tauri 桌面应用中执行真实 SSH / 本地 / 串口连接</div>' : ''}
         </div>`;
-      split.querySelector('#empty-new-host')?.addEventListener('click', () => this.hostModal.open(null, this.hosts));
-      split.querySelector('#empty-new-local')?.addEventListener('click', () => void this.openLocalTerminal());
-      split.querySelector('#empty-new-serial')?.addEventListener('click', () => this.serialModal.open(null));
-      split.querySelector('#empty-open-vault')?.addEventListener('click', () => this.setView('vault'));
       return;
     }
 
@@ -1918,7 +1888,7 @@ class RtermApp {
       if (algo) algo.textContent = 'russh 0.67 · 就绪';
       if (auth) auth.textContent = '未连接';
       if (x11) {
-        x11.textContent = `X11 · ${this.x11ActiveCount} 通道`;
+        x11.textContent = 'X11 未启用';
         x11.classList.remove('x11-on');
       }
       if (sftp) sftp.textContent = 'SFTP 空闲';
@@ -1957,7 +1927,7 @@ class RtermApp {
     if (auth) auth.textContent = tab.info.authUsed;
     if (x11) {
       x11.textContent = tab.info.x11Enabled
-        ? `X11 ${tab.info.x11Trusted ? 'Trusted' : 'Untrusted'} · ${this.x11ActiveCount} 通道`
+        ? `X11 已启用 (${tab.info.x11Trusted ? 'Trusted' : 'Untrusted'})`
         : 'X11 未启用';
       x11.classList.toggle('x11-on', tab.info.x11Enabled);
     }
@@ -1978,23 +1948,16 @@ class RtermApp {
     if (!list) return;
     const q = query.trim().toLowerCase();
     const actions: { label: string; tag: string; run: () => void }[] = [
-      { label: '打开本地终端（默认 Shell）', tag: '本地', run: () => void this.openLocalTerminal() },
-      ...this.localShells.map((s) => ({
-        label: `本地终端 · ${s.name}`,
-        tag: s.path,
-        run: () => void this.openLocalTerminal(s.path)
-      })),
+      { label: '新建连接（SSH / 本地终端 / 串口）', tag: '连接', run: () => this.connectionModal.open() },
       ...this.hosts.map((h) => ({ label: `连接主机 · ${h.name}`, tag: h.host, run: () => void this.connectToHost(h) })),
       ...this.serialProfiles.map((p) => ({
         label: `打开串口 · ${p.name}`,
         tag: `${p.portName} · ${p.baudRate}`,
         run: () => void this.connectToSerial(p)
       })),
-      { label: '新建 SSH 主机连接', tag: '操作', run: () => this.hostModal.open(null, this.hosts) },
       { label: '新建 SSH 端口转发隧道', tag: '隧道', run: () => this.openTunnelModal(null) },
-      { label: '新建串口终端连接', tag: '串口', run: () => this.serialModal.open(null) },
       { label: '打开密钥与凭据库 (Vault)', tag: '视图', run: () => this.setView('vault') },
-      { label: '打开 X11 与端口转发', tag: '视图', run: () => this.setView('tunnels') },
+      { label: '打开 SSH 端口转发隧道', tag: '视图', run: () => this.setView('tunnels') },
       {
         label: '检查应用更新',
         tag: '系统',
@@ -2025,16 +1988,7 @@ class RtermApp {
     document.querySelectorAll<HTMLButtonElement>('.rail-btn').forEach((btn) => {
       btn.addEventListener('click', () => this.setView(btn.dataset.view as 'workspace' | 'vault' | 'tunnels' | 'settings'));
     });
-    document.getElementById('btn-new-host')?.addEventListener('click', () => this.hostModal.open(null, this.hosts));
-    document.getElementById('btn-new-local')?.addEventListener('click', () => void this.openLocalTerminal());
-    document.getElementById('btn-new-serial')?.addEventListener('click', () => this.serialModal.open(null));
-    document.getElementById('btn-sidebar-add')?.addEventListener('click', () => this.hostModal.open(null, this.hosts));
-    document.getElementById('btn-sidebar-add-serial')?.addEventListener('click', () => this.serialModal.open(null));
-    document.getElementById('env-local-row')?.addEventListener('click', () => void this.openLocalTerminal());
-    document.getElementById('env-serial-row')?.addEventListener('click', () => {
-      void this.refreshSerialEnvCount();
-      this.serialModal.open(null);
-    });
+    document.getElementById('btn-new-connection')?.addEventListener('click', () => this.connectionModal.open());
     document.getElementById('btn-cmdk')?.addEventListener('click', () => this.openCmdK());
     document.getElementById('cmdk-input')?.addEventListener('input', (e) => this.renderCmdKList((e.target as HTMLInputElement).value));
     document.getElementById('btn-app-update')?.addEventListener('click', () => {
@@ -2048,8 +2002,6 @@ class RtermApp {
       }
     });
     document.getElementById('btn-tunnel-status')?.addEventListener('click', () => this.setView('tunnels'));
-    document.getElementById('btn-x11-status')?.addEventListener('click', () => this.setView('tunnels'));
-    document.getElementById('sb-x11')?.addEventListener('click', () => this.setView('tunnels'));
     document.getElementById('btn-toggle-split')?.addEventListener('click', () => void this.toggleSplit());
     document.getElementById('btn-toggle-sftp')?.addEventListener('click', () => {
       const active = this.activeSessionId ? this.sessions.get(this.activeSessionId) : null;
@@ -2154,8 +2106,9 @@ class RtermApp {
         }
       } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 't' && !e.shiftKey) {
         e.preventDefault();
-        void this.openLocalTerminal();
+        this.connectionModal.open();
       } else if (e.key === 'Escape') {
+        this.connectionModal.close();
         document.getElementById('modal-cmdk')?.classList.remove('open');
         document.getElementById('modal-update')?.classList.remove('open');
       }

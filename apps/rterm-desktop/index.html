@@ -29,14 +29,9 @@
       </div>
 
       <div class="topbar-actions">
-        <button class="tb-btn icon-only" id="btn-new-host" title="新建主机连接">
-          <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
-        </button>
-        <button class="tb-btn icon-only" id="btn-new-local" title="打开本地终端 (⌘T)">
-          <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
-        </button>
-        <button class="tb-btn icon-only" id="btn-new-serial" title="新建串口终端连接">
-          <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22v-5"/><path d="M9 8V2"/><path d="M15 8V2"/><path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z"/></svg>
+        <button class="tb-btn new-conn-btn" id="btn-new-connection" title="新建连接 (⌘T)">
+          <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+          <span>新建连接</span>
         </button>
         <button class="tb-btn" id="btn-cmdk" title="命令面板 (⌘K)">
           <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
@@ -52,10 +47,6 @@
         <button class="tb-btn tunnel-pill" id="btn-tunnel-status" title="管理 SSH 端口转发隧道">
           <span class="pulse-ring"></span>
           <span id="tunnel-pill-label">隧道 · 0</span>
-        </button>
-        <button class="tb-btn x11-pill" id="btn-x11-status" title="查看 X11 图形转发通道与诊断">
-          <span class="pulse-ring"></span>
-          <span id="x11-pill-label">X11 · 0</span>
         </button>
         <button class="tb-btn" id="btn-toggle-split" title="切换左右分屏 PTY">
           <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M12 4v16"/></svg>
@@ -88,9 +79,9 @@
         <button class="rail-btn" data-view="vault" title="密钥与凭据库 (Vault)">
           <svg class="ico ico-lg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round"><path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0 3 3L22 7l-3-3"/></svg>
         </button>
-        <button class="rail-btn" data-view="tunnels" title="X11 与端口转发">
+        <button class="rail-btn" data-view="tunnels" title="SSH 端口转发隧道">
           <svg class="ico ico-lg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round"><circle cx="6" cy="6" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="18" cy="18" r="2.5"/><path d="M8.5 6h7M6 8.5v5a4.5 4.5 0 0 0 4.5 4.5h5"/></svg>
-          <span class="rail-badge" id="rail-x11-badge" style="display:none"></span>
+          <span class="rail-badge" id="rail-tunnel-badge" style="display:none"></span>
         </button>
         <div class="rail-spacer"></div>
         <button class="rail-btn" data-view="settings" title="系统设置">
@@ -102,10 +93,6 @@
       <aside class="host-sidebar" id="host-sidebar">
         <div class="sidebar-header">
           <span class="sidebar-title">连接资产 (<span id="host-count">0</span>)</span>
-          <div style="display:flex;gap:3px">
-            <button class="btn ghost sm" id="btn-sidebar-add">+ 主机</button>
-            <button class="btn ghost sm" id="btn-sidebar-add-serial">+ 串口</button>
-          </div>
         </div>
 
         <div class="sidebar-search-wrap">
@@ -140,14 +127,14 @@
             </span>
             <span class="env-val warn" id="env-x11-val">探测中…</span>
           </div>
-          <div class="env-row clickable" id="env-local-row" title="点击打开本地终端 (⌘T)">
+          <div class="env-row" id="env-local-row">
             <span class="env-label">
               <span class="status-dot local" id="env-local-dot"></span>
               本地 Shell
             </span>
-            <span class="env-val" id="env-local-val">点击启动</span>
+            <span class="env-val" id="env-local-val">探测中…</span>
           </div>
-          <div class="env-row clickable" id="env-serial-row" title="点击新建串口连接并刷新端口">
+          <div class="env-row" id="env-serial-row">
             <span class="env-label">
               <span class="status-dot offline" id="env-serial-dot"></span>
               本机串口
@@ -190,7 +177,7 @@
         <span class="status-sep"></span>
         <span class="status-item" id="sb-auth">未连接</span>
         <span class="status-sep"></span>
-        <span class="status-item clickable" id="sb-x11" title="查看 X11 与端口转发">X11 未启用</span>
+        <span class="status-item" id="sb-x11">X11 未启用</span>
       </div>
       <div class="status-group">
         <span class="status-item mono" id="sb-sftp">SFTP 空闲</span>
@@ -202,9 +189,11 @@
     </footer>
   </div>
 
-  <!-- 弹层：新建/编辑主机与全认证配置 -->
+  <!-- 弹层：统一新建连接（SSH / 本地终端 / 串口） -->
+  <div class="modal-backdrop" id="modal-connection" role="dialog" aria-modal="true"></div>
+  <!-- 弹层：编辑主机与全认证配置 -->
   <div class="modal-backdrop" id="modal-host" role="dialog" aria-modal="true"></div>
-  <!-- 弹层：新建/编辑串口终端配置 -->
+  <!-- 弹层：编辑串口终端配置 -->
   <div class="modal-backdrop" id="modal-serial" role="dialog" aria-modal="true"></div>
   <!-- 弹层：新建/编辑 SSH 端口转发隧道 -->
   <div class="modal-backdrop" id="modal-tunnel" role="dialog" aria-modal="true"></div>

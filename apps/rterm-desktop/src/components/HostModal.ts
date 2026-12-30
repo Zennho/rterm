@@ -40,69 +40,79 @@ function defaultAuthMethod(type: AuthMethod['type']): AuthMethod {
   }
 }
 
-export class HostModal {
-  private backdrop: HTMLElement;
+export function createDefaultHostConfig(): HostConfig {
+  return {
+    id: `host-${Date.now()}`,
+    name: '',
+    group: '默认分组',
+    host: '',
+    port: 22,
+    username: 'root',
+    authChain: {
+      methods: [defaultAuthMethod('sshAgent'), defaultAuthMethod('password')],
+      stopOnCancel: true
+    },
+    proxyJump: null,
+    x11: {
+      enabled: false,
+      trusted: false,
+      cookieProxy: true,
+      screenNumber: 0,
+      localDisplayOverride: null,
+      untrustedTimeoutSecs: 1200
+    },
+    monitor: { enabled: true, intervalSecs: 2 },
+    remoteRoot: null,
+    keepaliveSecs: 30
+  };
+}
+
+export interface HostFormCallbacks {
+  onCancel: () => void;
+  onSaved: (host: HostConfig, connectAfter: boolean) => void;
+  onDeleted: (hostId: string) => void;
+}
+
+/** 可复用的 SSH 主机配置表单控制器（供编辑弹层与统一新建连接弹层共用） */
+export class HostFormController {
   private draft: HostConfig | null = null;
   private draftPassword = '';
   private hasSavedPassword = false;
   private openSeq = 0;
   private isEdit = false;
   private allHosts: HostConfig[] = [];
-  private onSaved: (host: HostConfig, connectAfter: boolean) => void;
-  private onDeleted: (hostId: string) => void;
+  private bodyEl: HTMLElement | null = null;
+  private footEl: HTMLElement | null = null;
+  private callbacks: HostFormCallbacks;
 
-  constructor(
-    backdrop: HTMLElement,
-    onSaved: (host: HostConfig, connectAfter: boolean) => void,
-    onDeleted: (hostId: string) => void
-  ) {
-    this.backdrop = backdrop;
-    this.onSaved = onSaved;
-    this.onDeleted = onDeleted;
-    this.backdrop.addEventListener('click', (e) => {
-      if (e.target === this.backdrop) this.close();
-    });
+  constructor(callbacks: HostFormCallbacks) {
+    this.callbacks = callbacks;
   }
 
-  public open(host: HostConfig | null, allHosts: HostConfig[]): void {
+  public prepare(host: HostConfig | null, allHosts: HostConfig[]): void {
     this.allHosts = allHosts;
     this.isEdit = !!host;
     this.draftPassword = '';
     this.hasSavedPassword = false;
-    const seq = ++this.openSeq;
-    this.draft = host
-      ? JSON.parse(JSON.stringify(host))
-      : {
-          id: `host-${Date.now()}`,
-          name: '',
-          group: '默认分组',
-          host: '',
-          port: 22,
-          username: 'root',
-          authChain: {
-            methods: [defaultAuthMethod('sshAgent'), defaultAuthMethod('password')],
-            stopOnCancel: true
-          },
-          proxyJump: null,
-          x11: {
-            enabled: false,
-            trusted: false,
-            cookieProxy: true,
-            screenNumber: 0,
-            localDisplayOverride: null,
-            untrustedTimeoutSecs: 1200
-          },
-          monitor: { enabled: true, intervalSecs: 2 },
-          remoteRoot: null,
-          keepaliveSecs: 30
-        };
-    this.render();
-    this.backdrop.classList.add('open');
+    this.openSeq++;
+    this.draft = host ? JSON.parse(JSON.stringify(host)) : createDefaultHostConfig();
+  }
 
-    if (host) {
-      void hostHasSavedPassword(host.id)
+  public updateHosts(allHosts: HostConfig[]): void {
+    this.allHosts = allHosts;
+  }
+
+  public mount(bodyEl: HTMLElement, footEl: HTMLElement): void {
+    this.bodyEl = bodyEl;
+    this.footEl = footEl;
+    this.render();
+
+    if (this.isEdit && this.draft) {
+      const targetId = this.draft.id;
+      const seq = this.openSeq;
+      void hostHasSavedPassword(targetId)
         .then((saved) => {
-          if (seq !== this.openSeq || this.draft?.id !== host.id) return;
+          if (seq !== this.openSeq || this.draft?.id !== targetId) return;
           this.hasSavedPassword = saved;
           this.syncInputs();
           this.render();
@@ -111,19 +121,38 @@ export class HostModal {
     }
   }
 
-  public close(): void {
+  public unmount(): void {
+    this.syncInputs();
+    this.bodyEl = null;
+    this.footEl = null;
+  }
+
+  public reset(): void {
     this.openSeq++;
-    this.backdrop.classList.remove('open');
     this.draft = null;
     this.draftPassword = '';
     this.hasSavedPassword = false;
+    this.bodyEl = null;
+    this.footEl = null;
   }
 
-  private syncInputs(): void {
-    if (!this.draft) return;
-    const val = (id: string) => this.backdrop.querySelector<HTMLInputElement | HTMLSelectElement>(id)?.value ?? '';
+  public hasDraft(): boolean {
+    return this.draft !== null;
+  }
+
+  public getDraftName(): string {
+    return this.draft?.name ?? '';
+  }
+
+  public syncInputs(): void {
+    if (!this.draft || !this.bodyEl) return;
+    const val = (id: string) =>
+      this.bodyEl?.querySelector<HTMLInputElement | HTMLSelectElement>(id)?.value ?? '';
+    const hostEl = this.bodyEl.querySelector<HTMLInputElement>('#hm-host');
+    if (!hostEl) return;
+
+    this.draft.host = hostEl.value.trim();
     this.draft.name = val('#hm-name').trim() || this.draft.host;
-    this.draft.host = val('#hm-host').trim();
     this.draft.port = Number(val('#hm-port')) || 22;
     this.draft.group = val('#hm-group').trim() || '默认分组';
     this.draft.username = val('#hm-user').trim() || 'root';
@@ -142,12 +171,12 @@ export class HostModal {
       primary.handlePath = val('#hm-fido-path').trim() || primary.handlePath;
     }
 
-    const pwdInput = this.backdrop.querySelector<HTMLInputElement>('#hm-password');
+    const pwdInput = this.bodyEl.querySelector<HTMLInputElement>('#hm-password');
     if (pwdInput) this.draftPassword = pwdInput.value;
 
-    const disp = this.backdrop.querySelector<HTMLInputElement>('#hm-x11-display');
+    const disp = this.bodyEl.querySelector<HTMLInputElement>('#hm-x11-display');
     if (disp) this.draft.x11.localDisplayOverride = disp.value.trim() || null;
-    const xmode = this.backdrop.querySelector<HTMLSelectElement>('#hm-x11-mode');
+    const xmode = this.bodyEl.querySelector<HTMLSelectElement>('#hm-x11-mode');
     if (xmode) this.draft.x11.trusted = xmode.value === 'trusted';
   }
 
@@ -195,91 +224,84 @@ export class HostModal {
     }
   }
 
-  private render(): void {
+  public render(): void {
     const d = this.draft;
-    if (!d) return;
+    const body = this.bodyEl;
+    const foot = this.footEl;
+    if (!d || !body || !foot) return;
     const primary = d.authChain.methods[0] ?? defaultAuthMethod('password');
 
-    this.backdrop.innerHTML = `
-      <div class="modal-dialog">
-        <div class="modal-head">
-          <h2 class="modal-title">${this.isEdit ? `编辑主机 · ${esc(d.name)}` : '新建 SSH 主机连接'}</h2>
-          <button class="btn ghost icon" id="hm-close">×</button>
+    body.innerHTML = `
+      <div class="form-section-title">基础连接与跳板</div>
+      <div class="form-grid-3">
+        <div class="field"><label>主机别名</label><input class="input" id="hm-name" value="${esc(d.name)}" placeholder="例如 prod-k8s-01" /></div>
+        <div class="field"><label>端口</label><input class="input mono" id="hm-port" type="number" value="${d.port}" /></div>
+        <div class="field"><label>分组</label><input class="input" id="hm-group" value="${esc(d.group)}" /></div>
+      </div>
+      <div class="form-grid">
+        <div class="field"><label>主机地址 / 域名</label><input class="input mono" id="hm-host" value="${esc(d.host)}" placeholder="192.168.1.10" /></div>
+        <div class="field"><label>用户名</label><input class="input mono" id="hm-user" value="${esc(d.username)}" /></div>
+      </div>
+      <div class="form-grid">
+        <div class="field">
+          <label>ProxyJump 跳板机</label>
+          <select class="select" id="hm-jump">
+            <option value="">直连目标主机</option>
+            ${this.allHosts
+              .filter((h) => h.id !== d.id)
+              .map((h) => `<option value="${esc(h.id)}" ${d.proxyJump === h.id ? 'selected' : ''}>${esc(h.name)} (${esc(h.host)})</option>`)
+              .join('')}
+          </select>
         </div>
-        <div class="modal-body">
-          <div class="form-section-title">基础连接与跳板</div>
-          <div class="form-grid-3">
-            <div class="field"><label>主机别名</label><input class="input" id="hm-name" value="${esc(d.name)}" placeholder="例如 prod-k8s-01" /></div>
-            <div class="field"><label>端口</label><input class="input mono" id="hm-port" type="number" value="${d.port}" /></div>
-            <div class="field"><label>分组</label><input class="input" id="hm-group" value="${esc(d.group)}" /></div>
-          </div>
-          <div class="form-grid">
-            <div class="field"><label>主机地址 / 域名</label><input class="input mono" id="hm-host" value="${esc(d.host)}" placeholder="192.168.1.10" /></div>
-            <div class="field"><label>用户名</label><input class="input mono" id="hm-user" value="${esc(d.username)}" /></div>
-          </div>
-          <div class="form-grid">
-            <div class="field">
-              <label>ProxyJump 跳板机</label>
-              <select class="select" id="hm-jump">
-                <option value="">直连目标主机</option>
-                ${this.allHosts
-                  .filter((h) => h.id !== d.id)
-                  .map((h) => `<option value="${esc(h.id)}" ${d.proxyJump === h.id ? 'selected' : ''}>${esc(h.name)} (${esc(h.host)})</option>`)
-                  .join('')}
-              </select>
-            </div>
-            <div class="field"><label>默认远端目录</label><input class="input mono" id="hm-root" value="${esc(d.remoteRoot ?? '')}" placeholder="留空使用用户主目录" /></div>
-          </div>
+        <div class="field"><label>默认远端目录</label><input class="input mono" id="hm-root" value="${esc(d.remoteRoot ?? '')}" placeholder="留空使用用户主目录" /></div>
+      </div>
 
-          <div class="form-section-title">首选认证方式（失败自动回退至 Password）</div>
-          <div class="auth-tabs">
-            ${AUTH_OPTIONS.map((o) => `<button type="button" class="auth-tab-btn ${primary.type === o.type ? 'active' : ''}" data-pick-auth="${o.type}">${o.label}</button>`).join('')}
-          </div>
-          <div class="auth-detail-box">${this.renderAuthDetail(primary)}</div>
+      <div class="form-section-title">首选认证方式（失败自动回退至 Password）</div>
+      <div class="auth-tabs">
+        ${AUTH_OPTIONS.map((o) => `<button type="button" class="auth-tab-btn ${primary.type === o.type ? 'active' : ''}" data-pick-auth="${o.type}">${o.label}</button>`).join('')}
+      </div>
+      <div class="auth-detail-box">${this.renderAuthDetail(primary)}</div>
 
-          <div class="form-section-title">X11 图形转发</div>
-          <div class="auth-detail-box">
-            <div style="display:flex;align-items:center;justify-content:space-between">
-              <div>
-                <div style="font-size:12.5px;font-weight:600">启用 X11 转发</div>
-                <div style="font-size:11px;color:var(--color-muted)">以随机欺骗 MIT-MAGIC-COOKIE-1 注册 x11-req，并在本地安全替换</div>
-              </div>
-              <button type="button" class="switch x11 ${d.x11.enabled ? 'on' : ''}" id="hm-x11-switch"></button>
-            </div>
-            ${
-              d.x11.enabled
-                ? `<div class="form-grid">
-                    <div class="field"><label>安全模式</label>
-                      <select class="select" id="hm-x11-mode">
-                        <option value="untrusted" ${!d.x11.trusted ? 'selected' : ''}>Untrusted (-X 隔离推荐)</option>
-                        <option value="trusted" ${d.x11.trusted ? 'selected' : ''}>Trusted (-Y 兼容 GLX)</option>
-                      </select>
-                    </div>
-                    <div class="field"><label>覆盖本地 DISPLAY（可选）</label>
-                      <div style="display:flex;gap:6px">
-                        <input class="input mono" id="hm-x11-display" value="${esc(d.x11.localDisplayOverride ?? '')}" placeholder="自动探测" />
-                        <button type="button" class="btn" id="hm-x11-probe">探测</button>
-                      </div>
-                    </div>
-                  </div>`
-                : ''
-            }
+      <div class="form-section-title">X11 图形转发</div>
+      <div class="auth-detail-box">
+        <div style="display:flex;align-items:center;justify-content:space-between">
+          <div>
+            <div style="font-size:12.5px;font-weight:600">启用 X11 转发</div>
+            <div style="font-size:11px;color:var(--color-muted)">启用后，在远端运行图形程序即可直接弹出本地窗口</div>
           </div>
+          <button type="button" class="switch x11 ${d.x11.enabled ? 'on' : ''}" id="hm-x11-switch"></button>
         </div>
-        <div class="modal-foot">
-          <div>${this.isEdit ? `<button class="btn danger sm" id="hm-delete">删除主机</button>` : `<span class="mon-sub">凭据 AES-256-GCM 加密保存于本地应用目录</span>`}</div>
-          <div style="display:flex;gap:8px;flex-shrink:0">
-            <button class="btn" id="hm-cancel">取消</button>
-            <button class="btn" id="hm-save">保存</button>
-            <button class="btn primary" id="hm-save-connect">保存并连接</button>
-          </div>
-        </div>
+        ${
+          d.x11.enabled
+            ? `<div class="form-grid">
+                <div class="field"><label>安全模式</label>
+                  <select class="select" id="hm-x11-mode">
+                    <option value="untrusted" ${!d.x11.trusted ? 'selected' : ''}>Untrusted (-X 隔离推荐)</option>
+                    <option value="trusted" ${d.x11.trusted ? 'selected' : ''}>Trusted (-Y 兼容 GLX)</option>
+                  </select>
+                </div>
+                <div class="field"><label>覆盖本地 DISPLAY（可选）</label>
+                  <div style="display:flex;gap:6px">
+                    <input class="input mono" id="hm-x11-display" value="${esc(d.x11.localDisplayOverride ?? '')}" placeholder="自动探测" />
+                    <button type="button" class="btn" id="hm-x11-probe">探测</button>
+                  </div>
+                </div>
+              </div>`
+            : ''
+        }
       </div>`;
 
-    this.backdrop.querySelector('#hm-close')?.addEventListener('click', () => this.close());
-    this.backdrop.querySelector('#hm-cancel')?.addEventListener('click', () => this.close());
+    foot.innerHTML = `
+      <div>${this.isEdit ? `<button class="btn danger sm" id="hm-delete">删除主机</button>` : `<span class="mon-sub">凭据 AES-256-GCM 加密保存于本地应用目录</span>`}</div>
+      <div style="display:flex;gap:8px;flex-shrink:0">
+        <button class="btn" id="hm-cancel">取消</button>
+        <button class="btn" id="hm-save">保存</button>
+        <button class="btn primary" id="hm-save-connect">保存并连接</button>
+      </div>`;
 
-    this.backdrop.querySelectorAll<HTMLButtonElement>('[data-pick-auth]').forEach((btn) => {
+    foot.querySelector('#hm-cancel')?.addEventListener('click', () => this.callbacks.onCancel());
+
+    body.querySelectorAll<HTMLButtonElement>('[data-pick-auth]').forEach((btn) => {
       btn.addEventListener('click', () => {
         if (!this.draft) return;
         this.syncInputs();
@@ -291,14 +313,14 @@ export class HostModal {
       });
     });
 
-    this.backdrop.querySelector('#hm-x11-switch')?.addEventListener('click', () => {
+    body.querySelector('#hm-x11-switch')?.addEventListener('click', () => {
       if (!this.draft) return;
       this.syncInputs();
       this.draft.x11.enabled = !this.draft.x11.enabled;
       this.render();
     });
 
-    this.backdrop.querySelector('#hm-clear-password')?.addEventListener('click', async () => {
+    body.querySelector('#hm-clear-password')?.addEventListener('click', async () => {
       if (!this.draft) return;
       try {
         await hostClearPassword(this.draft.id);
@@ -311,7 +333,7 @@ export class HostModal {
       }
     });
 
-    this.backdrop.querySelector('#hm-x11-probe')?.addEventListener('click', async () => {
+    body.querySelector('#hm-x11-probe')?.addEventListener('click', async () => {
       const list = await x11ProbeLocal();
       const ok = list.find((p) => p.available);
       showToast(ok ? `已检测到本地 X Server：${ok.endpoint}` : '未检测到本地 X Server，请确认已启动 XQuartz / VcXsrv');
@@ -330,22 +352,72 @@ export class HostModal {
           await hostSetPassword(saved.id, this.draftPassword);
           this.draftPassword = '';
         }
-        this.close();
-        this.onSaved(saved, connectAfter);
+        this.callbacks.onSaved(saved, connectAfter);
       } catch (e) {
         showToast(`保存主机失败：${String(e)}`);
       }
     };
 
-    this.backdrop.querySelector('#hm-save')?.addEventListener('click', () => void handleSave(false));
-    this.backdrop.querySelector('#hm-save-connect')?.addEventListener('click', () => void handleSave(true));
-    this.backdrop.querySelector('#hm-delete')?.addEventListener('click', async () => {
+    foot.querySelector('#hm-save')?.addEventListener('click', () => void handleSave(false));
+    foot.querySelector('#hm-save-connect')?.addEventListener('click', () => void handleSave(true));
+    foot.querySelector('#hm-delete')?.addEventListener('click', async () => {
       if (!this.draft) return;
       if (!window.confirm(`确认删除主机 ${this.draft.name}？`)) return;
       await deleteHost(this.draft.id);
-      const id = this.draft.id;
-      this.close();
-      this.onDeleted(id);
+      this.callbacks.onDeleted(this.draft.id);
     });
+  }
+}
+
+/** 独立 SSH 主机编辑弹层 */
+export class HostModal {
+  private backdrop: HTMLElement;
+  private form: HostFormController;
+
+  constructor(
+    backdrop: HTMLElement,
+    onSaved: (host: HostConfig, connectAfter: boolean) => void,
+    onDeleted: (hostId: string) => void
+  ) {
+    this.backdrop = backdrop;
+    this.form = new HostFormController({
+      onCancel: () => this.close(),
+      onSaved: (saved, connectAfter) => {
+        this.close();
+        onSaved(saved, connectAfter);
+      },
+      onDeleted: (deletedId) => {
+        this.close();
+        onDeleted(deletedId);
+      }
+    });
+    this.backdrop.addEventListener('click', (e) => {
+      if (e.target === this.backdrop) this.close();
+    });
+  }
+
+  public open(host: HostConfig | null, allHosts: HostConfig[]): void {
+    this.form.prepare(host, allHosts);
+    const title = host ? `编辑主机 · ${esc(this.form.getDraftName())}` : '新建 SSH 主机连接';
+    this.backdrop.innerHTML = `
+      <div class="modal-dialog">
+        <div class="modal-head">
+          <h2 class="modal-title">${title}</h2>
+          <button class="btn ghost icon" id="hm-close">×</button>
+        </div>
+        <div class="modal-body" id="hm-body"></div>
+        <div class="modal-foot" id="hm-foot"></div>
+      </div>`;
+    this.backdrop.querySelector('#hm-close')?.addEventListener('click', () => this.close());
+    this.form.mount(
+      this.backdrop.querySelector('#hm-body')!,
+      this.backdrop.querySelector('#hm-foot')!
+    );
+    this.backdrop.classList.add('open');
+  }
+
+  public close(): void {
+    this.backdrop.classList.remove('open');
+    this.form.reset();
   }
 }

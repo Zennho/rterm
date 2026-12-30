@@ -1,12 +1,5 @@
-import {
-  tunnelsList,
-  tunnelsRemove,
-  tunnelsToggle,
-  x11CloseChannel,
-  x11ListChannels,
-  x11ProbeLocal
-} from '../api/tauri';
-import type { HostConfig, SessionInfo, TunnelRule, X11ChannelStats, X11ProbeResult } from '../api/types';
+import { tunnelsList, tunnelsRemove, tunnelsToggle } from '../api/tauri';
+import type { HostConfig, SessionInfo, TunnelRule } from '../api/types';
 import { esc, fmtBytes, showToast } from '../utils';
 import { formatSshTunnelCommand } from './TunnelModal';
 
@@ -16,7 +9,6 @@ export interface TunnelsViewOptions {
   onOpenTunnelModal: (rule: TunnelRule | null) => void;
   onConnectHost: (hostId: string) => Promise<SessionInfo | null>;
   onStatsChanged: (activeTunnels: number) => void;
-  onX11Changed: () => void;
 }
 
 type TunnelFilter = 'all' | 'active' | 'local' | 'remote' | 'dynamic';
@@ -24,21 +16,13 @@ type TunnelFilter = 'all' | 'active' | 'local' | 'remote' | 'dynamic';
 export function mountTunnelsView(root: HTMLElement, opts: TunnelsViewOptions): () => void {
   let disposed = false;
   let filter: TunnelFilter = 'all';
-  let probes: X11ProbeResult[] = [];
-  let channels: X11ChannelStats[] = [];
   let tunnels: TunnelRule[] = [];
   let togglingIds = new Set<string>();
   let pollTimer: number | null = null;
 
-  const loadData = async (includeProbes: boolean) => {
-    const [nextProbes, nextChannels, nextTunnels] = await Promise.all([
-      includeProbes ? x11ProbeLocal() : Promise.resolve(probes),
-      x11ListChannels(),
-      tunnelsList()
-    ]);
+  const loadData = async () => {
+    const nextTunnels = await tunnelsList();
     if (disposed) return;
-    probes = nextProbes;
-    channels = nextChannels;
     tunnels = nextTunnels;
     opts.onStatsChanged(tunnels.filter((t) => t.active).length);
     render();
@@ -81,7 +65,7 @@ export function mountTunnelsView(root: HTMLElement, opts: TunnelsViewOptions): (
     } finally {
       togglingIds.delete(rule.id);
       if (!disposed) {
-        await loadData(false);
+        await loadData();
       }
     }
   };
@@ -110,38 +94,6 @@ export function mountTunnelsView(root: HTMLElement, opts: TunnelsViewOptions): (
       if (filter === 'local' || filter === 'remote' || filter === 'dynamic') return t.tunnelType === filter;
       return true;
     });
-
-    const diagCards = probes
-      .map(
-        (p) => `
-      <div class="diag-card ${p.available ? 'active' : ''}">
-        <div style="display:flex;justify-content:space-between;align-items:center">
-          <strong style="font-size:13px">${esc(p.name)}</strong>
-          <span class="badge ${p.available ? 'ok' : 'neutral'}">${esc(p.status)}</span>
-        </div>
-        <div class="diag-endpoint">${esc(p.endpoint)}</div>
-        <div style="font-size:11px;color:var(--color-muted);line-height:1.45">${esc(p.detail)}</div>
-      </div>`
-      )
-      .join('');
-
-    const chRows = channels.length
-      ? channels
-          .map(
-            (c) => `
-        <tr>
-          <td class="mono">#${c.channelId}</td>
-          <td>${esc(c.hostName)}</td>
-          <td class="mono">${esc(c.peerAddr)}</td>
-          <td class="mono">${esc(c.display)}</td>
-          <td><span class="badge ${c.trusted ? 'warn' : 'x11'}">${c.trusted ? 'Trusted -Y' : 'Untrusted -X'}</span></td>
-          <td><span class="badge ok">${c.cookieReplaced ? '已替换' : '直通'}</span></td>
-          <td class="num">${fmtBytes(c.bytesTx + c.bytesRx)}</td>
-          <td style="text-align:right"><button class="btn danger sm" data-kill-sid="${esc(c.sessionId)}" data-kill-cid="${c.channelId}">断开</button></td>
-        </tr>`
-          )
-          .join('')
-      : `<tr><td colspan="8" style="text-align:center;color:var(--color-muted);padding:16px">当前无活跃 X11 转发通道。</td></tr>`;
 
     const tnRows = filteredTunnels.length
       ? filteredTunnels
@@ -218,7 +170,7 @@ export function mountTunnelsView(root: HTMLElement, opts: TunnelsViewOptions): (
     root.innerHTML = `
       <div class="page-header">
         <div>
-          <h1 class="page-title">SSH 端口隧道与 X11 转发</h1>
+          <h1 class="page-title">SSH 端口转发隧道</h1>
           <p class="page-desc">基于已复用 SSH 通道开启 Local (-L)、Remote (-R) 与 Dynamic SOCKS5 (-D) 加密隧道，支持自动拉起连接、实时流量与活跃连接监控。</p>
         </div>
         <div style="display:flex;gap:8px">
@@ -281,19 +233,9 @@ export function mountTunnelsView(root: HTMLElement, opts: TunnelsViewOptions): (
           </thead>
           <tbody>${tnRows}</tbody>
         </table>
-      </div>
+      </div>`;
 
-      <div class="panel-card">
-        <div class="panel-card-head"><h3 class="panel-card-title">活跃 X11 转发通道 (${channels.length})</h3><span class="badge x11">默认 Untrusted 隔离模式</span></div>
-        <table class="data-table">
-          <thead><tr><th>通道</th><th>主机</th><th>来源端点</th><th>DISPLAY</th><th>模式</th><th>Cookie 代理</th><th>流量</th><th style="text-align:right">操作</th></tr></thead>
-          <tbody>${chRows}</tbody>
-        </table>
-      </div>
-
-      <div class="diag-grid">${diagCards}</div>`;
-
-    root.querySelector('#tn-refresh-btn')?.addEventListener('click', () => void loadData(true));
+    root.querySelector('#tn-refresh-btn')?.addEventListener('click', () => void loadData());
     root.querySelector('#tn-add-btn')?.addEventListener('click', () => opts.onOpenTunnelModal(null));
     root.querySelector('#tn-add-btn-inline')?.addEventListener('click', () => opts.onOpenTunnelModal(null));
 
@@ -343,22 +285,14 @@ export function mountTunnelsView(root: HTMLElement, opts: TunnelsViewOptions): (
         if (!window.confirm(`确认删除隧道规则「${rule.name}」？`)) return;
         await tunnelsRemove(rule.id);
         showToast('隧道规则已删除');
-        await loadData(false);
-      });
-    });
-
-    root.querySelectorAll<HTMLButtonElement>('[data-kill-cid]').forEach((btn) => {
-      btn.addEventListener('click', async () => {
-        await x11CloseChannel(btn.dataset.killSid!, Number(btn.dataset.killCid));
-        opts.onX11Changed();
-        await loadData(false);
+        await loadData();
       });
     });
   };
 
-  void loadData(true);
+  void loadData();
   pollTimer = window.setInterval(() => {
-    if (!disposed) void loadData(false);
+    if (!disposed) void loadData();
   }, 1500);
 
   return () => {
