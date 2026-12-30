@@ -2,6 +2,15 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 规范与语义化版本控制（SemVer）。
 
+## [0.1.9] - 2026-12-30
+
+### 新增与优化 (Added & Changed)
+- **远程文件管理与常见文件在线预览**：`rterm-core` 新增 `FilePreviewKind`、`FilePreviewMode`（`auto` / `head` / `tail`）与 `RemoteFilePreview`；`rterm-sftp` 新增零依赖 `preview` 模块（RFC 4648 Base64、16 字节 Hex + ASCII Dump、魔数/扩展名/无后缀配置与二进制控制字符探测）及 `stat_entry`、`create_file`、`write_text_file`（保留原有 Unix 权限）、`read_file_preview`、`remove_dir_all`（拒绝删除 `/` 或 `.`，不穿透符号链接）；新增 `sftp_create_file`、`sftp_preview_remote_file`、`sftp_write_remote_file` IPC 命令并升级 `sftp_remove` 支持 `recursive` 递归删除。
+- **多功能预览 / 在线编辑弹窗（`FilePreviewModal`）**：双击远端文件即可预览（支持左/右双远端栏）；支持文本/代码/配置/日志（行号、自动换行、字号缩放、`⌘F` 文件内搜索、在线编辑 + `⌘S` 保存、大日志首/尾 256KB 切片）、Markdown 安全渲染、JSON 校验/美化/压缩、CSV/TSV 表格（前 500 行）、HTML 沙箱预览、SVG 安全预览、图片（缩放/棋盘格/分辨率）、PDF、音频/视频原生播放、二进制 Hex Dump 与同目录上/下一个文件快速切换。
+- **SFTP 面板交互增强**：新增「预览」「新建文件」「重命名」按钮与递归删除确认，左右面板新增刷新按钮与实时名称筛选框，并新增远端右键上下文菜单（预览、编辑、下载、跨服发送、复制路径、重命名、改权限、递归删除、新建与刷新）。
+- **顶部会话标签栏溢出布局修复**：标签栏改为弹性收缩（自动缩写标题并保留悬停全名提示），拥挤时自动隐藏未激活标签关闭按钮；当标签仍超出宽度时自动显示 `‹`/`›` 滚动按钮与带计数的全部会话下拉菜单（挂于 `document.body` 防裁切），支持鼠标滚轮横向滚动、中键关闭与切换标签自动 `scrollIntoView`。
+- **测试覆盖**：新增 `rterm-sftp` Base64、Hex Dump、SVG/无后缀配置/魔数截断保护/伪文本降级单测，以及 `rterm-ssh` 真协议端到端远端文件管理与预览集成测试（全量 45/45 通过）。
+
 ## [0.1.8] - 2026-12-30
 
 ### 新增与优化 (Added & Changed)

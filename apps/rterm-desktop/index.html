@@ -14,7 +14,19 @@
         <span class="brand-name">rterm</span>
       </div>
 
-      <div class="tabs-strip" id="tabs-strip" role="tablist" aria-label="会话标签"></div>
+      <div class="tabs-shell" id="tabs-shell">
+        <button class="tab-nav-btn" id="tabs-scroll-left" type="button" title="向左滚动标签" hidden>
+          <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="m15 18-6-6 6-6"/></svg>
+        </button>
+        <div class="tabs-strip" id="tabs-strip" role="tablist" aria-label="会话标签"></div>
+        <button class="tab-nav-btn" id="tabs-scroll-right" type="button" title="向右滚动标签" hidden>
+          <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="m9 18 6-6-6-6"/></svg>
+        </button>
+        <button class="tab-overflow-btn" id="tabs-overflow-btn" type="button" title="查看全部会话标签" aria-haspopup="menu" aria-expanded="false" hidden>
+          <span id="tabs-overflow-count">0</span>
+          <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="m6 9 6 6 6-6"/></svg>
+        </button>
+      </div>
 
       <div class="topbar-actions">
         <button class="tb-btn icon-only" id="btn-new-host" title="新建主机连接">

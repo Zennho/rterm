@@ -107,7 +107,7 @@
 
 | 子系统 | 核心能力 |
 | :--- | :--- |
-| **SFTP 双栏引擎** | 通道复用免重连、本地/远端路径直编跳转、新建目录、`chmod` 权限修改、删除；支持**跨服务器直接流式发送文件与递归目录**（零本地临时文件、双栏切换服务器并排浏览与「跨服发送」弹窗）、**递归目录上传/下载**、**面板内 HTML5 跨栏拖拽与操作系统文件管理器拖入上传**、**OSC 7 自动跟随终端目录**；`TransferManager` 提供信号量并发控制、64 KiB 分片、**BLAKE3 尾部 64 KiB 校验断点续传**、全局限速、暂停/恢复/取消与 100ms 节流进度上报 |
+| **SFTP 双栏引擎** | 通道复用免重连、本地/远端路径直编跳转、名称筛选与刷新、新建文件/目录、重命名、`chmod` 权限修改、递归删除与远端右键菜单；支持**常见文件在线预览与编辑**（文本/代码/大日志首尾切片/Markdown/JSON/CSV/HTML 沙箱/SVG/图片/PDF/音视频/Hex Dump，双击即开、在线编辑 `⌘S` 保存）、**跨服务器直接流式发送文件与递归目录**（零本地临时文件）、**递归目录上传/下载**、**面板内 HTML5 跨栏拖拽与操作系统文件管理器拖入上传**、**OSC 7 自动跟随终端目录**；`TransferManager` 提供信号量并发控制、64 KiB 分片、**BLAKE3 尾部 64 KiB 校验断点续传**、全局限速、暂停/恢复/取消与 100ms 节流进度上报 |
 | **本地终端 (`rterm-local`)** | 基于 `portable-pty 0.9` 跨平台支持 POSIX PTY / Windows ConPTY；自动探测 `$SHELL`、`/etc/shells`、`zsh`/`bash`/`fish`/`sh`/`pwsh`/`powershell`/`cmd`/Git Bash/`wsl`；支持 `⌘T` 一键启动、多 Shell 下拉新建、OSC 7 目录显示、搜索、清屏与退出后重启 |
 | **串口终端 (`rterm-serial`)** | 基于 `serialport 4` 自动发现本机串口（macOS 去重 `tty.*` 优先 `cu.*` 与 USB）；支持不断线热切波特率、DTR/RTS 控制、Break 脉冲、本地回显、CR/LF/CRLF 行尾切换、毫秒时间戳 16 字节对照 HEX 接收与底部快捷文本/HEX 发送栏 |
 | **终端搜索** | 基于 `@xterm/addon-search`，覆盖 SSH 主/分屏、串口与本地终端；支持 `⌘F` / `Ctrl+F` 唤起、区分大小写（`Aa`）、全词匹配（`\b`）、正则（`.*`）、匹配计数与 `Enter` / `Shift+Enter` 跳转 |
@@ -206,9 +206,9 @@ rterm/
 
 前往 [GitHub Releases](https://github.com/Zennho/rterm/releases/latest) 下载对应平台安装包：
 
-- **macOS**：`rterm_0.1.8_aarch64.dmg`（Apple Silicon） / `rterm_0.1.8_x64.dmg`（Intel），打开并拖入 `Applications`。
-- **Linux (`x86_64`)**：`rterm_0.1.8_amd64.AppImage` / `rterm_0.1.8_amd64.deb` / `rterm-0.1.8-1.x86_64.rpm`。
-- **Windows (`x86_64`)**：`rterm_0.1.8_x64-setup.exe`（NSIS） / `rterm_0.1.8_x64_en-US.msi`。
+- **macOS**：`rterm_0.1.9_aarch64.dmg`（Apple Silicon） / `rterm_0.1.9_x64.dmg`（Intel），打开并拖入 `Applications`。
+- **Linux (`x86_64`)**：`rterm_0.1.9_amd64.AppImage` / `rterm_0.1.9_amd64.deb` / `rterm-0.1.9-1.x86_64.rpm`。
+- **Windows (`x86_64`)**：`rterm_0.1.9_x64-setup.exe`（NSIS） / `rterm_0.1.9_x64_en-US.msi`。
 - **应用内自动更新**：从 `v0.1.1` 起内置基于 GitHub Releases（`latest.json` + Minisign 签名校验）的自动检查与后台静默下载，下载就绪后点击顶栏胶囊即可重启升级。
 - **注意（从 ≤ `v0.1.2` 升级）**：`v0.1.3` 起凭据存储由系统钥匙串切换为本地 AES-256-GCM 加密文件（免系统弹窗），首次从旧版升级需重新输入一次密码；后续版本升级将自动保留。
 - **SHA256 校验**：

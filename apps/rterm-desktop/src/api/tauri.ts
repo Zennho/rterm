@@ -8,18 +8,21 @@ import type {
   ChallengeAnswer,
   DirListing,
   DirTransferSummary,
+  FilePreviewMode,
   HostConfig,
   HostMetricsSnapshot,
   KnownHostRecord,
   LocalRootItem,
   LocalSessionInfo,
   LocalShellInfo,
+  RemoteFilePreview,
   RuntimeEnvInfo,
   SerialPortInfo,
   SerialProfile,
   SerialSessionInfo,
   SessionEvent,
   SessionInfo,
+  SftpEntry,
   TransferProgress,
   TunnelRule,
   VaultKeyMeta,
@@ -170,12 +173,47 @@ export async function sftpMkdir(sessionId: string, path: string): Promise<void> 
   return invoke('sftp_mkdir', { sessionId, path });
 }
 
+export async function sftpCreateFile(sessionId: string, path: string): Promise<void> {
+  return invoke('sftp_create_file', { sessionId, path });
+}
+
 export async function sftpChmod(sessionId: string, path: string, mode: number): Promise<void> {
   return invoke('sftp_chmod', { sessionId, path, mode });
 }
 
-export async function sftpRemove(sessionId: string, path: string, isDir: boolean): Promise<void> {
-  return invoke('sftp_remove', { sessionId, path, isDir });
+export async function sftpRename(sessionId: string, from: string, to: string): Promise<void> {
+  return invoke('sftp_rename', { sessionId, from, to });
+}
+
+export async function sftpRemove(
+  sessionId: string,
+  path: string,
+  isDir: boolean,
+  recursive = false
+): Promise<void> {
+  return invoke('sftp_remove', { sessionId, path, isDir, recursive });
+}
+
+export async function sftpPreviewRemoteFile(
+  sessionId: string,
+  path: string,
+  mode: FilePreviewMode = 'auto'
+): Promise<RemoteFilePreview> {
+  return invoke<RemoteFilePreview>('sftp_preview_remote_file', { sessionId, path, mode });
+}
+
+export async function sftpWriteRemoteFile(
+  sessionId: string,
+  path: string,
+  content: string,
+  modeHint?: number
+): Promise<SftpEntry> {
+  return invoke<SftpEntry>('sftp_write_remote_file', {
+    sessionId,
+    path,
+    content,
+    modeHint: modeHint ?? null
+  });
 }
 
 export async function sftpUpload(sessionId: string, localPath: string, remotePath: string): Promise<TransferProgress> {

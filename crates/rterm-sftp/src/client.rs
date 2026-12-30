@@ -1,12 +1,20 @@
 use std::fs;
+use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
-use rterm_core::{RtermError, RtermResult, SftpEntry};
+use rterm_core::{
+    FilePreviewKind, FilePreviewMode, RemoteFilePreview, RtermError, RtermResult, SftpEntry,
+};
 use russh_sftp::client::SftpSession;
-use russh_sftp::protocol::FileAttributes;
-use tokio::io::{AsyncRead, AsyncWrite};
+use russh_sftp::protocol::{FileAttributes, OpenFlags};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWrite, AsyncWriteExt};
+
+use crate::preview::{
+    HEX_DUMP_BYTES, LARGE_TEXT_SLICE_BYTES, build_remote_preview, classify_by_name,
+};
+use crate::transfer::{join_remote_path, normalize_remote_path};
 
 /// 将 Unix mode 位格式化为类似 `drwxr-xr-x` 的权限字符串。
 pub fn format_mode(mode: u32, is_dir: bool, is_symlink: bool) -> String {
@@ -238,5 +246,247 @@ impl SftpClient {
             .set_metadata(path, attrs)
             .await
             .map_err(|e| RtermError::Sftp(format!("修改远端权限失败 ({path})：{e}")))
+    }
+
+    /// 获取单个远端文件或目录的元数据并映射为 `SftpEntry`。
+    pub async fn stat_entry(&self, path: &str) -> RtermResult<SftpEntry> {
+        let meta = self
+            .session
+            .symlink_metadata(path)
+            .await
+            .map_err(|e| RtermError::Sftp(format!("获取远端文件信息失败 ({path})：{e}")))?;
+        let is_symlink = meta.is_symlink();
+        let is_dir = meta.is_dir();
+        let mode = meta.permissions.unwrap_or(0o644) & 0o7777;
+        let name = Path::new(path)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.to_owned());
+        Ok(SftpEntry {
+            name,
+            full_path: path.to_owned(),
+            is_dir,
+            is_symlink,
+            size: if is_dir { 0 } else { meta.size.unwrap_or(0) },
+            mode,
+            perms_text: format_mode(mode, is_dir, is_symlink),
+            mtime_secs: meta.mtime.unwrap_or(0) as i64,
+        })
+    }
+
+    /// 创建空远端文件（若已存在则返回错误避免意外清空）。
+    pub async fn create_file(&self, path: &str) -> RtermResult<()> {
+        let mut f = self
+            .session
+            .open_with_flags(
+                path,
+                OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE,
+            )
+            .await
+            .map_err(|e| RtermError::Sftp(format!("创建远端文件失败 ({path})：{e}")))?;
+        f.shutdown()
+            .await
+            .map_err(|e| RtermError::Sftp(format!("关闭新建文件句柄失败 ({path})：{e}")))?;
+        Ok(())
+    }
+
+    /// 将 UTF-8 文本保存写入远端文件（保留原有 Unix 权限）。
+    pub async fn write_text_file(
+        &self,
+        path: &str,
+        content: &str,
+        mode_hint: Option<u32>,
+    ) -> RtermResult<SftpEntry> {
+        let existing_mode = match mode_hint {
+            Some(m) => Some(m & 0o7777),
+            None => self
+                .session
+                .metadata(path)
+                .await
+                .ok()
+                .and_then(|m| m.permissions)
+                .map(|m| m & 0o7777),
+        };
+
+        let mut f = self
+            .session
+            .open_with_flags(
+                path,
+                OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE,
+            )
+            .await
+            .map_err(|e| RtermError::Sftp(format!("打开远端文件写入失败 ({path})：{e}")))?;
+        f.write_all(content.as_bytes())
+            .await
+            .map_err(|e| RtermError::Sftp(format!("写入远端文件内容失败 ({path})：{e}")))?;
+        f.flush()
+            .await
+            .map_err(|e| RtermError::Sftp(format!("刷新远端文件失败 ({path})：{e}")))?;
+        f.shutdown()
+            .await
+            .map_err(|e| RtermError::Sftp(format!("关闭远端文件失败 ({path})：{e}")))?;
+
+        if let Some(mode) = existing_mode {
+            let _ = self.chmod(path, mode).await;
+        }
+        self.stat_entry(path).await
+    }
+
+    /// 读取远端文件并生成结构化预览（支持文本/代码/Markdown/JSON/CSV/HTML/SVG、图片、PDF、音视频、Hex Dump 及大文件首尾切片）。
+    pub async fn read_file_preview(
+        &self,
+        path: &str,
+        mode: FilePreviewMode,
+    ) -> RtermResult<RemoteFilePreview> {
+        let entry = self.stat_entry(path).await?;
+        if entry.is_dir {
+            return Err(RtermError::InvalidInput(format!(
+                "目录无法预览：{path}"
+            )));
+        }
+
+        let (preset_kind, preset_mime, max_bytes) = classify_by_name(&entry.name);
+
+        // 超过二进制媒体预览上限时直接返回 TooLarge 提示（避免把几百 MB 视频读入内存）
+        if matches!(
+            preset_kind,
+            FilePreviewKind::Image | FilePreviewKind::Pdf | FilePreviewKind::Audio | FilePreviewKind::Video
+        ) && entry.size > max_bytes
+        {
+            return Ok(RemoteFilePreview {
+                path: entry.full_path,
+                name: entry.name,
+                size: entry.size,
+                mode: entry.mode,
+                perms_text: entry.perms_text,
+                mtime_secs: entry.mtime_secs,
+                mime: preset_mime.to_owned(),
+                kind: FilePreviewKind::TooLarge,
+                truncated: true,
+                from_tail: false,
+                editable: false,
+                read_bytes: 0,
+                text_content: None,
+                binary_base64: None,
+                hex_dump: None,
+            });
+        }
+
+        let (read_limit, from_tail) = match preset_kind {
+            FilePreviewKind::Text => match mode {
+                FilePreviewMode::Tail if entry.size > LARGE_TEXT_SLICE_BYTES => {
+                    (LARGE_TEXT_SLICE_BYTES, true)
+                }
+                FilePreviewMode::Head if entry.size > LARGE_TEXT_SLICE_BYTES => {
+                    (LARGE_TEXT_SLICE_BYTES, false)
+                }
+                _ if entry.size > max_bytes => (LARGE_TEXT_SLICE_BYTES, false),
+                _ => (entry.size, false),
+            },
+            FilePreviewKind::Binary => (entry.size.min(HEX_DUMP_BYTES as u64), false),
+            FilePreviewKind::Image
+            | FilePreviewKind::Pdf
+            | FilePreviewKind::Audio
+            | FilePreviewKind::Video => (entry.size, false),
+            FilePreviewKind::TooLarge => (0, false),
+        };
+
+        let start_offset = if from_tail {
+            entry.size.saturating_sub(read_limit)
+        } else {
+            0
+        };
+        let truncated = entry.size > read_limit;
+
+        let mut rf = self
+            .session
+            .open_with_flags(path, OpenFlags::READ)
+            .await
+            .map_err(|e| RtermError::Sftp(format!("打开远端文件预览失败 ({path})：{e}")))?;
+
+        if start_offset > 0 {
+            rf.seek(SeekFrom::Start(start_offset))
+                .await
+                .map_err(|e| RtermError::Sftp(format!("定位远端文件末尾失败 ({path})：{e}")))?;
+        }
+
+        let mut buf = Vec::with_capacity(read_limit.min(1024 * 1024) as usize);
+        let mut chunk = vec![0u8; 64 * 1024];
+        while (buf.len() as u64) < read_limit {
+            let need = (read_limit - buf.len() as u64).min(chunk.len() as u64) as usize;
+            let n = rf
+                .read(&mut chunk[..need])
+                .await
+                .map_err(|e| RtermError::Sftp(format!("读取远端预览分片失败 ({path})：{e}")))?;
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        let _ = rf.shutdown().await;
+
+        Ok(build_remote_preview(
+            &entry,
+            &buf,
+            truncated,
+            from_tail,
+            start_offset,
+        ))
+    }
+
+    /// 递归删除远端非空目录（拒绝删除 `/` 或 `.`，不跟随符号链接以防误删外部目标）。
+    pub async fn remove_dir_all(&self, path: &str) -> RtermResult<usize> {
+        let norm = normalize_remote_path(path);
+        if norm == "/" || norm == "." || norm.is_empty() {
+            return Err(RtermError::InvalidInput(format!(
+                "安全保护：拒绝递归删除目录 ({norm})"
+            )));
+        }
+
+        // 若目标本身是符号链接，仅解除链接本身，绝不穿透删除外部目录
+        if let Ok(entry) = self.stat_entry(&norm).await
+            && (entry.is_symlink || !entry.is_dir)
+        {
+            self.remove_file(&norm).await?;
+            return Ok(1);
+        }
+
+        // 先使用 DFS 后序收集所有子目录与文件
+        let mut visit_stack = vec![norm.clone()];
+        let mut dirs_postorder = Vec::new();
+        let mut files = Vec::new();
+
+        while let Some(dir) = visit_stack.pop() {
+            dirs_postorder.push(dir.clone());
+            let raw_entries = self
+                .session
+                .read_dir(&dir)
+                .await
+                .map_err(|e| RtermError::Sftp(format!("扫描待删除远端目录失败 ({dir})：{e}")))?;
+            for entry in raw_entries {
+                let name = entry.file_name();
+                if name == "." || name == ".." {
+                    continue;
+                }
+                let child = join_remote_path(&dir, &name);
+                let meta = entry.metadata();
+                if meta.is_symlink() || !meta.is_dir() {
+                    files.push(child);
+                } else {
+                    visit_stack.push(child);
+                }
+            }
+        }
+
+        let mut removed = 0usize;
+        for f in files {
+            self.remove_file(&f).await?;
+            removed += 1;
+        }
+        for d in dirs_postorder.into_iter().rev() {
+            self.remove_dir(&d).await?;
+            removed += 1;
+        }
+        Ok(removed)
     }
 }

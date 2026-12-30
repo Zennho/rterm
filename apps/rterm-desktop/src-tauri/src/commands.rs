@@ -8,11 +8,12 @@ use rterm_auth::{
     list_agent_identities, list_known_hosts, remove_known_host_line,
 };
 use rterm_core::{
-    AppSettings, AuthChallenge, ChallengeAnswer, ConflictPolicy, DirTransferSummary, HostConfig,
-    HostKeyVerdict, HostMetricsSnapshot, KnownHostRecord, LocalSessionInfo, LocalShellInfo,
-    RtermError, RtermResult, RuntimeEnvInfo, SecretString, SerialPortInfo, SerialProfile,
-    SerialSessionInfo, SessionEvent, SessionInfo, SftpEntry, TransferProgress, TunnelRule,
-    VaultKeyMeta, X11ChannelStats, X11ProbeResult, host_password_credential_key,
+    AppSettings, AuthChallenge, ChallengeAnswer, ConflictPolicy, DirTransferSummary,
+    FilePreviewMode, HostConfig, HostKeyVerdict, HostMetricsSnapshot, KnownHostRecord,
+    LocalSessionInfo, LocalShellInfo, RemoteFilePreview, RtermError, RtermResult, RuntimeEnvInfo,
+    SecretString, SerialPortInfo, SerialProfile, SerialSessionInfo, SessionEvent, SessionInfo,
+    SftpEntry, TransferProgress, TunnelRule, VaultKeyMeta, X11ChannelStats, X11ProbeResult,
+    host_password_credential_key,
 };
 use rterm_local::detect_available_shells;
 use rterm_serial::list_serial_ports;
@@ -480,13 +481,54 @@ pub async fn sftp_remove(
     session_id: String,
     path: String,
     is_dir: bool,
+    recursive: Option<bool>,
 ) -> RtermResult<()> {
     let client = state.sessions.get_or_open_sftp(&session_id).await?;
     if is_dir {
-        client.remove_dir(&path).await
+        if recursive.unwrap_or(false) {
+            client.remove_dir_all(&path).await?;
+        } else {
+            client.remove_dir(&path).await?;
+        }
     } else {
-        client.remove_file(&path).await
+        client.remove_file(&path).await?;
     }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn sftp_create_file(
+    state: State<'_, AppState>,
+    session_id: String,
+    path: String,
+) -> RtermResult<()> {
+    let client = state.sessions.get_or_open_sftp(&session_id).await?;
+    client.create_file(&path).await
+}
+
+#[tauri::command]
+pub async fn sftp_preview_remote_file(
+    state: State<'_, AppState>,
+    session_id: String,
+    path: String,
+    mode: Option<FilePreviewMode>,
+) -> RtermResult<RemoteFilePreview> {
+    let client = state.sessions.get_or_open_sftp(&session_id).await?;
+    client
+        .read_file_preview(&path, mode.unwrap_or(FilePreviewMode::Auto))
+        .await
+}
+
+#[tauri::command]
+pub async fn sftp_write_remote_file(
+    state: State<'_, AppState>,
+    session_id: String,
+    path: String,
+    content: String,
+    mode_hint: Option<u32>,
+) -> RtermResult<SftpEntry> {
+    let client = state.sessions.get_or_open_sftp(&session_id).await?;
+    client.write_text_file(&path, &content, mode_hint).await
 }
 
 #[tauri::command]

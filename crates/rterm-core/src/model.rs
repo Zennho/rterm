@@ -261,6 +261,53 @@ pub struct SftpEntry {
     pub mtime_secs: i64,
 }
 
+/// 远端文件预览类型。
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum FilePreviewKind {
+    Text,
+    Image,
+    Pdf,
+    Audio,
+    Video,
+    Binary,
+    TooLarge,
+}
+
+/// 远端文件预览读取模式。
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum FilePreviewMode {
+    #[default]
+    Auto,
+    Head,
+    Tail,
+}
+
+/// 远端文件预览响应载荷。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteFilePreview {
+    pub path: String,
+    pub name: String,
+    pub size: u64,
+    pub mode: u32,
+    pub perms_text: String,
+    pub mtime_secs: i64,
+    pub mime: String,
+    pub kind: FilePreviewKind,
+    pub truncated: bool,
+    pub from_tail: bool,
+    pub editable: bool,
+    pub read_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_content: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binary_base64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hex_dump: Option<String>,
+}
+
 /// 传输方向。
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]

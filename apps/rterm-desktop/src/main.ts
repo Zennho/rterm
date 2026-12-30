@@ -251,6 +251,10 @@ class RtermApp {
   private updater: UpdateManager;
   private unlistenSettingsUpdate: (() => void) | null = null;
   private unmountTunnelsView: (() => void) | null = null;
+  private tabOverflowMenuEl: HTMLElement | null = null;
+  private onTabMenuPointerDown: ((e: PointerEvent) => void) | null = null;
+  private onTabMenuKeyDown: ((e: KeyboardEvent) => void) | null = null;
+  private tabsResizeObserver: ResizeObserver | null = null;
 
   constructor() {
     this.monitor = new MonitorPanel(document.getElementById('monitor-panel')!);
@@ -1271,38 +1275,216 @@ class RtermApp {
     }
   }
 
+  private getTabMeta(t: ActiveSessionTab): { title: string; subtitle: string; dotCls: string; disconnected: boolean } {
+    const title =
+      t.kind === 'ssh'
+        ? t.info.hostName
+        : t.kind === 'serial'
+        ? `${t.info.name} (${t.info.baudRate})`
+        : `本地 · ${t.info.shellName}`;
+    const subtitle =
+      t.kind === 'ssh'
+        ? `${t.info.username}@${t.info.host}:${t.info.port}`
+        : t.kind === 'serial'
+        ? `${t.info.portName} · ${formatSerialFrame(t.info)}`
+        : t.cwd || t.info.shellPath;
+    const dotCls =
+      t.kind === 'serial'
+        ? t.connected
+          ? 'serial-active'
+          : ''
+        : t.kind === 'local'
+        ? t.connected
+          ? 'local-active'
+          : ''
+        : t.info.x11Enabled
+        ? 'x11-active'
+        : '';
+    const disconnected = (t.kind === 'serial' || t.kind === 'local') && !t.connected;
+    return { title, subtitle, dotCls, disconnected };
+  }
+
+  private async activateSession(sid: string): Promise<void> {
+    if (!this.sessions.has(sid)) return;
+    this.activeSessionId = sid;
+    this.setView('workspace');
+    this.renderTabs();
+    this.renderTerminals();
+    this.updateStatusbar();
+    await this.syncActiveSessionPanels(this.activeSessionId);
+  }
+
+  private async closeSession(sid: string): Promise<void> {
+    const tab = this.sessions.get(sid);
+    if (tab) {
+      tab.mainTerm.dispose();
+      if (tab.kind === 'ssh') tab.splitTerm?.dispose();
+      this.sessions.delete(sid);
+      if (isTauriRuntime()) {
+        if (tab.kind === 'serial') {
+          if (tab.connected) void serialDisconnect(sid);
+        } else if (tab.kind === 'local') {
+          if (tab.connected) void localClose(sid);
+        } else {
+          void disconnectSession(sid).then(() => this.refreshTunnelBadge());
+        }
+      }
+    }
+    if (this.activeSessionId === sid) {
+      this.activeSessionId = this.sessions.keys().next().value ?? null;
+    }
+    this.renderHosts();
+    this.renderTabs();
+    this.renderTerminals();
+    this.updateStatusbar();
+    await this.syncActiveSessionPanels(this.activeSessionId);
+  }
+
+  private updateTabsOverflowUI(): void {
+    const strip = document.getElementById('tabs-strip');
+    const leftBtn = document.getElementById('tabs-scroll-left') as HTMLButtonElement | null;
+    const rightBtn = document.getElementById('tabs-scroll-right') as HTMLButtonElement | null;
+    const overflowBtn = document.getElementById('tabs-overflow-btn') as HTMLButtonElement | null;
+    const overflowCount = document.getElementById('tabs-overflow-count');
+    if (!strip) return;
+
+    const count = this.sessions.size;
+    const avgWidth = count > 0 ? strip.clientWidth / count : 999;
+    const overflowing = count > 0 && strip.scrollWidth > strip.clientWidth + 2;
+    strip.classList.toggle('is-compact', count > 2 && (overflowing || avgWidth < 118));
+
+    if (leftBtn) {
+      leftBtn.hidden = !overflowing;
+      leftBtn.disabled = strip.scrollLeft <= 1;
+    }
+    if (rightBtn) {
+      rightBtn.hidden = !overflowing;
+      rightBtn.disabled = strip.scrollLeft + strip.clientWidth >= strip.scrollWidth - 2;
+    }
+    if (overflowBtn) {
+      overflowBtn.hidden = !overflowing;
+      if (overflowCount) overflowCount.textContent = String(count);
+      if (!overflowing) this.closeTabOverflowMenu();
+    }
+  }
+
+  private closeTabOverflowMenu(): void {
+    if (this.tabOverflowMenuEl) {
+      this.tabOverflowMenuEl.remove();
+      this.tabOverflowMenuEl = null;
+    }
+    const btn = document.getElementById('tabs-overflow-btn');
+    if (btn) {
+      btn.classList.remove('open');
+      btn.setAttribute('aria-expanded', 'false');
+    }
+    if (this.onTabMenuPointerDown) {
+      document.removeEventListener('pointerdown', this.onTabMenuPointerDown, true);
+      this.onTabMenuPointerDown = null;
+    }
+    if (this.onTabMenuKeyDown) {
+      document.removeEventListener('keydown', this.onTabMenuKeyDown, true);
+      this.onTabMenuKeyDown = null;
+    }
+  }
+
+  private toggleTabOverflowMenu(): void {
+    if (this.tabOverflowMenuEl) {
+      this.closeTabOverflowMenu();
+      return;
+    }
+    const btn = document.getElementById('tabs-overflow-btn');
+    if (!btn || this.sessions.size === 0) return;
+
+    const menu = document.createElement('div');
+    menu.className = 'tabs-overflow-menu';
+    menu.setAttribute('role', 'menu');
+    const itemsHtml = Array.from(this.sessions.values())
+      .map((t) => {
+        const sid = t.info.sessionId;
+        const { title, subtitle, dotCls, disconnected } = this.getTabMeta(t);
+        const active = sid === this.activeSessionId;
+        return `
+          <div class="tabs-overflow-item ${active ? 'active' : ''}" role="menuitem" data-menu-sid="${esc(sid)}">
+            <span class="tab-dot ${dotCls}" ${disconnected ? 'style="background:var(--color-muted)"' : ''}></span>
+            <div class="tabs-overflow-text">
+              <span class="tabs-overflow-title">${esc(title)}</span>
+              <span class="tabs-overflow-sub">${esc(subtitle)}</span>
+            </div>
+            <button type="button" class="tabs-overflow-close" data-menu-close-sid="${esc(sid)}" title="断开并关闭">×</button>
+          </div>`;
+      })
+      .join('');
+    menu.innerHTML = `<div class="tabs-overflow-head">全部会话 (${this.sessions.size})</div>${itemsHtml}`;
+
+    document.body.appendChild(menu);
+    this.tabOverflowMenuEl = menu;
+    btn.classList.add('open');
+    btn.setAttribute('aria-expanded', 'true');
+
+    const rect = btn.getBoundingClientRect();
+    const menuRect = menu.getBoundingClientRect();
+    let left = rect.right - menuRect.width;
+    if (left < 8) left = 8;
+    if (left + menuRect.width > window.innerWidth - 8) {
+      left = Math.max(8, window.innerWidth - menuRect.width - 8);
+    }
+    const top = Math.min(window.innerHeight - menuRect.height - 8, rect.bottom + 4);
+    menu.style.left = `${left}px`;
+    menu.style.top = `${Math.max(8, top)}px`;
+
+    menu.querySelectorAll<HTMLElement>('[data-menu-sid]').forEach((row) => {
+      row.addEventListener('click', (e) => {
+        if ((e.target as HTMLElement).closest('[data-menu-close-sid]')) return;
+        const sid = row.dataset.menuSid!;
+        this.closeTabOverflowMenu();
+        void this.activateSession(sid);
+      });
+    });
+
+    menu.querySelectorAll<HTMLButtonElement>('[data-menu-close-sid]').forEach((closeBtn) => {
+      closeBtn.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        const sid = closeBtn.dataset.menuCloseSid!;
+        await this.closeSession(sid);
+        this.closeTabOverflowMenu();
+        this.updateTabsOverflowUI();
+        if (this.sessions.size > 0) {
+          const overflowBtn = document.getElementById('tabs-overflow-btn');
+          if (overflowBtn && !overflowBtn.hidden) this.toggleTabOverflowMenu();
+        }
+      });
+    });
+
+    this.onTabMenuPointerDown = (e: PointerEvent) => {
+      const target = e.target as Node | null;
+      if (target && (menu.contains(target) || btn.contains(target))) return;
+      this.closeTabOverflowMenu();
+    };
+    this.onTabMenuKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') this.closeTabOverflowMenu();
+    };
+    document.addEventListener('pointerdown', this.onTabMenuPointerDown, true);
+    document.addEventListener('keydown', this.onTabMenuKeyDown, true);
+  }
+
   private renderTabs(): void {
     const strip = document.getElementById('tabs-strip');
     if (!strip) return;
     if (this.sessions.size === 0) {
       strip.innerHTML = `<span style="font-size:12px;color:var(--color-muted);padding-left:6px">无活跃会话</span>`;
+      this.closeTabOverflowMenu();
+      this.updateTabsOverflowUI();
       return;
     }
 
     strip.innerHTML = Array.from(this.sessions.values())
       .map((t) => {
         const sid = t.info.sessionId;
-        const title =
-          t.kind === 'ssh'
-            ? t.info.hostName
-            : t.kind === 'serial'
-            ? `${t.info.name} (${t.info.baudRate})`
-            : `本地 · ${t.info.shellName}`;
-        const dotCls =
-          t.kind === 'serial'
-            ? t.connected
-              ? 'serial-active'
-              : ''
-            : t.kind === 'local'
-            ? t.connected
-              ? 'local-active'
-              : ''
-            : t.info.x11Enabled
-            ? 'x11-active'
-            : '';
-        const disconnected = (t.kind === 'serial' || t.kind === 'local') && !t.connected;
+        const { title, subtitle, dotCls, disconnected } = this.getTabMeta(t);
+        const active = sid === this.activeSessionId;
         return `
-          <div class="session-tab ${sid === this.activeSessionId ? 'active' : ''}" data-sid="${esc(sid)}">
+          <div class="session-tab ${active ? 'active' : ''}" role="tab" aria-selected="${active ? 'true' : 'false'}" data-sid="${esc(sid)}" title="${esc(`${title} · ${subtitle}`)}">
             <span class="tab-dot ${dotCls}" ${disconnected ? 'style="background:var(--color-muted)"' : ''}></span>
             <span class="tab-title">${esc(title)}</span>
             <button class="tab-close" data-close-sid="${esc(sid)}" title="断开并关闭">×</button>
@@ -1311,45 +1493,31 @@ class RtermApp {
       .join('');
 
     strip.querySelectorAll<HTMLElement>('.session-tab').forEach((el) => {
-      el.addEventListener('click', async (e) => {
+      el.addEventListener('click', (e) => {
         if ((e.target as HTMLElement).closest('[data-close-sid]')) return;
-        this.activeSessionId = el.dataset.sid ?? null;
-        this.setView('workspace');
-        this.renderTabs();
-        this.renderTerminals();
-        this.updateStatusbar();
-        await this.syncActiveSessionPanels(this.activeSessionId);
+        void this.activateSession(el.dataset.sid ?? '');
+      });
+      // 支持鼠标中键快速关闭标签
+      el.addEventListener('auxclick', (e) => {
+        if (e.button === 1) {
+          e.preventDefault();
+          void this.closeSession(el.dataset.sid ?? '');
+        }
       });
     });
 
     strip.querySelectorAll<HTMLButtonElement>('[data-close-sid]').forEach((btn) => {
-      btn.addEventListener('click', async (e) => {
+      btn.addEventListener('click', (e) => {
         e.stopPropagation();
-        const sid = btn.dataset.closeSid!;
-        const tab = this.sessions.get(sid);
-        if (tab) {
-          tab.mainTerm.dispose();
-          if (tab.kind === 'ssh') tab.splitTerm?.dispose();
-          this.sessions.delete(sid);
-          if (isTauriRuntime()) {
-            if (tab.kind === 'serial') {
-              if (tab.connected) void serialDisconnect(sid);
-            } else if (tab.kind === 'local') {
-              if (tab.connected) void localClose(sid);
-            } else {
-              void disconnectSession(sid).then(() => this.refreshTunnelBadge());
-            }
-          }
-        }
-        if (this.activeSessionId === sid) {
-          this.activeSessionId = this.sessions.keys().next().value ?? null;
-        }
-        this.renderHosts();
-        this.renderTabs();
-        this.renderTerminals();
-        this.updateStatusbar();
-        await this.syncActiveSessionPanels(this.activeSessionId);
+        void this.closeSession(btn.dataset.closeSid!);
       });
+    });
+
+    window.requestAnimationFrame(() => {
+      this.updateTabsOverflowUI();
+      const activeEl = strip.querySelector<HTMLElement>('.session-tab.active');
+      activeEl?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+      window.requestAnimationFrame(() => this.updateTabsOverflowUI());
     });
   }
 
@@ -1938,6 +2106,35 @@ class RtermApp {
     document.getElementById('modal-update')?.addEventListener('click', (e) => {
       if (e.target === e.currentTarget) (e.currentTarget as HTMLElement).classList.remove('open');
     });
+
+    const tabsStrip = document.getElementById('tabs-strip');
+    const tabsShell = document.getElementById('tabs-shell');
+    tabsStrip?.addEventListener('scroll', () => this.updateTabsOverflowUI(), { passive: true });
+    tabsStrip?.addEventListener(
+      'wheel',
+      (e) => {
+        if (!tabsStrip || tabsStrip.scrollWidth <= tabsStrip.clientWidth + 1) return;
+        if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+          e.preventDefault();
+          tabsStrip.scrollLeft += e.deltaY;
+        }
+      },
+      { passive: false }
+    );
+    document.getElementById('tabs-scroll-left')?.addEventListener('click', () => {
+      if (!tabsStrip) return;
+      tabsStrip.scrollBy({ left: -Math.max(140, Math.floor(tabsStrip.clientWidth * 0.6)), behavior: 'smooth' });
+    });
+    document.getElementById('tabs-scroll-right')?.addEventListener('click', () => {
+      if (!tabsStrip) return;
+      tabsStrip.scrollBy({ left: Math.max(140, Math.floor(tabsStrip.clientWidth * 0.6)), behavior: 'smooth' });
+    });
+    document.getElementById('tabs-overflow-btn')?.addEventListener('click', () => this.toggleTabOverflowMenu());
+    window.addEventListener('resize', () => this.updateTabsOverflowUI());
+    if (typeof ResizeObserver !== 'undefined' && tabsShell) {
+      this.tabsResizeObserver = new ResizeObserver(() => this.updateTabsOverflowUI());
+      this.tabsResizeObserver.observe(tabsShell);
+    }
     document.getElementById('modal-cmdk')?.addEventListener('click', (e) => {
       if (e.target === e.currentTarget) (e.currentTarget as HTMLElement).classList.remove('open');
     });

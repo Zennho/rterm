@@ -2,6 +2,7 @@ import {
   sftpCancelTransfer,
   sftpChmod,
   sftpClearFinished,
+  sftpCreateFile,
   sftpDownload,
   sftpDownloadDir,
   sftpListLocal,
@@ -10,6 +11,7 @@ import {
   sftpListTransfers,
   sftpMkdir,
   sftpRemove,
+  sftpRename,
   sftpTogglePauseTransfer,
   sftpTransferRemoteToRemote,
   sftpTransferRemoteToRemoteDir,
@@ -20,6 +22,7 @@ import {
 } from '../api/tauri';
 import type { HostConfig, LocalRootItem, SessionInfo, SftpEntry, TransferProgress } from '../api/types';
 import { esc, fmtBytes, fmtRate, fmtTime, showToast } from '../utils';
+import { FilePreviewModal } from './FilePreviewModal';
 
 const FOLDER_ICO = `<svg class="ico ico-sm" style="color:var(--color-accent)" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>`;
 const FILE_ICO = `<svg class="ico ico-sm" style="color:var(--color-muted)" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/></svg>`;
@@ -61,6 +64,8 @@ export class SftpPanel {
   private remoteEntries: SftpEntry[] = [];
   private selectedLeft: SftpEntry | null = null;
   private selectedRemote: SftpEntry | null = null;
+  private leftFilter = '';
+  private remoteFilter = '';
   private activePane: 'left' | 'right' = 'right';
 
   private connectedSessions: SftpSessionOption[] = [];
@@ -77,6 +82,7 @@ export class SftpPanel {
   private onDocPointerDown: ((e: PointerEvent) => void) | null = null;
   private onDocKeyDown: ((e: KeyboardEvent) => void) | null = null;
   private crossModalEl: HTMLElement | null = null;
+  private previewModal = new FilePreviewModal();
 
   private onClose: () => void;
   private onSpeedText: (text: string) => void;
@@ -1004,9 +1010,12 @@ export class SftpPanel {
           <span class="badge neutral" id="sftp-session-badge">等待会话</span>
         </div>
         <div class="sftp-actions">
+          <button class="btn ghost sm" id="sftp-preview-btn" title="预览或编辑选中的远端文件（亦可双击远端文件）" disabled>预览</button>
           <button class="btn ghost sm sftp-cross-btn" id="sftp-cross-btn" title="将选中的远端文件或目录直接发送到另一台服务器" disabled>跨服发送</button>
           <button class="btn ghost sm sftp-follow-btn ${this.followTerminal ? 'active' : ''}" id="sftp-follow-btn" title="通过 OSC 7 自动跟随终端当前目录">跟随终端</button>
+          <button class="btn ghost sm" id="sftp-touch-btn" disabled>新建文件</button>
           <button class="btn ghost sm" id="sftp-mkdir-btn" disabled>新建目录</button>
+          <button class="btn ghost sm" id="sftp-rename-btn" disabled>重命名</button>
           <button class="btn ghost sm" id="sftp-chmod-btn" disabled>改权限</button>
           <button class="btn ghost sm" id="sftp-rm-btn" disabled>删除</button>
           <button class="btn ghost sm" id="sftp-clear-btn">清空已完成</button>
@@ -1029,7 +1038,9 @@ export class SftpPanel {
               <span class="sftp-root-caret">▾</span>
             </button>
             <button class="btn ghost icon" id="sftp-local-up" style="width:22px;height:22px" title="上级目录">↑</button>
+            <button class="btn ghost icon" id="sftp-local-refresh" style="width:22px;height:22px" title="刷新当前目录">↻</button>
             <input class="sftp-path-input" id="sftp-local-path" type="text" title="回车跳转路径" spellcheck="false" />
+            <input class="sftp-filter-input" id="sftp-left-filter" type="text" placeholder="筛选…" title="按名称过滤当前目录" spellcheck="false" />
           </div>
           <div class="sftp-table-wrap" id="sftp-local-wrap">
             <table class="sftp-table">
@@ -1051,7 +1062,9 @@ export class SftpPanel {
               <span class="sftp-root-caret">▾</span>
             </button>
             <button class="btn ghost icon" id="sftp-remote-up" style="width:22px;height:22px" title="上级目录">↑</button>
+            <button class="btn ghost icon" id="sftp-remote-refresh" style="width:22px;height:22px" title="刷新当前远端目录">↻</button>
             <input class="sftp-path-input" id="sftp-remote-path" type="text" title="回车跳转远端路径" spellcheck="false" />
+            <input class="sftp-filter-input" id="sftp-remote-filter" type="text" placeholder="筛选…" title="按名称过滤当前目录" spellcheck="false" />
           </div>
           <div class="sftp-table-wrap" id="sftp-remote-wrap">
             <table class="sftp-table">
@@ -1148,7 +1161,14 @@ export class SftpPanel {
       crossBtn.classList.toggle('ready', this.connectedSessions.length >= 2 && anyRemote);
     }
 
-    for (const id of ['#sftp-mkdir-btn', '#sftp-chmod-btn', '#sftp-rm-btn']) {
+    for (const id of [
+      '#sftp-preview-btn',
+      '#sftp-touch-btn',
+      '#sftp-mkdir-btn',
+      '#sftp-rename-btn',
+      '#sftp-chmod-btn',
+      '#sftp-rm-btn'
+    ]) {
       const btn = this.root.querySelector<HTMLButtonElement>(id);
       if (btn) btn.disabled = !anyRemote;
     }
@@ -1179,11 +1199,15 @@ export class SftpPanel {
 
     const prevScrollTop = wrap ? wrap.scrollTop : 0;
     const isRemote = this.leftMode === 'remote';
-    const entries = isRemote ? this.leftRemoteEntries : this.localEntries;
+    const rawEntries = isRemote ? this.leftRemoteEntries : this.localEntries;
+    const filterQ = this.leftFilter.trim().toLowerCase();
+    const entries = filterQ
+      ? rawEntries.filter((e) => e.name.toLowerCase().includes(filterQ))
+      : rawEntries;
     const currentPath = isRemote ? this.leftRemotePath : this.localPath;
 
     if (this.selectedLeft) {
-      this.selectedLeft = entries.find((e) => e.fullPath === this.selectedLeft?.fullPath) ?? null;
+      this.selectedLeft = rawEntries.find((e) => e.fullPath === this.selectedLeft?.fullPath) ?? null;
     }
     if (pathEl && document.activeElement !== pathEl) {
       pathEl.value = currentPath;
@@ -1195,16 +1219,18 @@ export class SftpPanel {
       }
     }
 
-    tbody.innerHTML = entries
-      .map(
-        (e) => `
-      <tr draggable="true" class="${this.selectedLeft?.fullPath === e.fullPath ? 'selected' : ''}" data-local-path="${esc(e.fullPath)}">
+    tbody.innerHTML = entries.length
+      ? entries
+          .map(
+            (e) => `
+      <tr draggable="true" class="${this.selectedLeft?.fullPath === e.fullPath ? 'selected' : ''}" data-local-path="${esc(e.fullPath)}" title="${esc(e.fullPath)}">
         <td><div class="sftp-name-cell">${e.isDir ? FOLDER_ICO : FILE_ICO}<span class="sftp-name-text">${esc(e.name)}</span></div></td>
         <td class="num">${e.isDir ? '-' : fmtBytes(e.size)}</td>
         <td class="${isRemote ? 'mono' : 'num'}">${isRemote ? esc(e.permsText) : fmtTime(e.mtimeSecs)}</td>
       </tr>`
-      )
-      .join('');
+          )
+          .join('')
+      : `<tr><td colspan="3" style="text-align:center;color:var(--color-muted);padding:16px">${filterQ ? '无匹配条目' : '空目录'}</td></tr>`;
 
     if (wrap) wrap.scrollTop = resetScroll ? 0 : prevScrollTop;
   }
@@ -1224,17 +1250,24 @@ export class SftpPanel {
       pathEl.value = this.sessionId ? this.remotePath : '';
     }
 
+    const filterQ = this.remoteFilter.trim().toLowerCase();
+    const visibleEntries = filterQ
+      ? this.remoteEntries.filter((e) => e.name.toLowerCase().includes(filterQ))
+      : this.remoteEntries;
+
     tbody.innerHTML = this.sessionId
-      ? this.remoteEntries
-          .map(
-            (e) => `
-      <tr draggable="true" class="${this.selectedRemote?.fullPath === e.fullPath ? 'selected' : ''}" data-remote-path="${esc(e.fullPath)}">
+      ? visibleEntries.length
+        ? visibleEntries
+            .map(
+              (e) => `
+      <tr draggable="true" class="${this.selectedRemote?.fullPath === e.fullPath ? 'selected' : ''}" data-remote-path="${esc(e.fullPath)}" title="${esc(e.isDir ? e.fullPath : `${e.fullPath}（双击预览）`)}">
         <td><div class="sftp-name-cell">${e.isDir ? FOLDER_ICO : FILE_ICO}<span class="sftp-name-text">${esc(e.name)}</span></div></td>
         <td class="num">${e.isDir ? '-' : fmtBytes(e.size)}</td>
         <td class="mono">${esc(e.permsText)}</td>
       </tr>`
-          )
-          .join('')
+            )
+            .join('')
+        : `<tr><td colspan="3" style="text-align:center;color:var(--color-muted);padding:16px">${filterQ ? '无匹配条目' : '空目录'}</td></tr>`
       : `<tr><td colspan="3" style="text-align:center;color:var(--color-muted);padding:18px">请先连接 SSH 主机以启用 SFTP 子系统复用</td></tr>`;
 
     if (wrap) wrap.scrollTop = resetScroll ? 0 : prevScrollTop;
@@ -1357,6 +1390,25 @@ export class SftpPanel {
       void this.refreshRemote(this.parentDir(this.remotePath));
     });
 
+    this.root.querySelector('#sftp-local-refresh')?.addEventListener('click', () => {
+      if (this.leftMode === 'remote') {
+        void this.refreshLeftRemote(this.leftRemotePath);
+      } else {
+        void this.refreshLocal(this.localPath || undefined);
+      }
+    });
+    this.root.querySelector('#sftp-remote-refresh')?.addEventListener('click', () => {
+      void this.refreshRemote(this.remotePath);
+    });
+    this.root.querySelector<HTMLInputElement>('#sftp-left-filter')?.addEventListener('input', (e) => {
+      this.leftFilter = (e.target as HTMLInputElement).value;
+      this.renderLeftList(true);
+    });
+    this.root.querySelector<HTMLInputElement>('#sftp-remote-filter')?.addEventListener('input', (e) => {
+      this.remoteFilter = (e.target as HTMLInputElement).value;
+      this.renderRemoteList(true);
+    });
+
     // 双栏路径输入框回车跳转
     const localInput = this.root.querySelector<HTMLInputElement>('#sftp-local-path');
     localInput?.addEventListener('keydown', (e) => {
@@ -1414,10 +1466,33 @@ export class SftpPanel {
       if (!tr) return;
       const list = this.leftMode === 'remote' ? this.leftRemoteEntries : this.localEntries;
       const entry = list.find((item) => item.fullPath === tr.dataset.localPath);
-      if (entry?.isDir) {
+      if (!entry) return;
+      if (entry.isDir) {
         if (this.leftMode === 'remote') void this.refreshLeftRemote(entry.fullPath);
         else void this.refreshLocal(entry.fullPath);
+      } else if (this.leftMode === 'remote' && this.leftSessionId) {
+        this.openRemotePreview('left', this.leftSessionId, entry, false);
       }
+    });
+    localTbody?.addEventListener('contextmenu', (e) => {
+      if (this.leftMode !== 'remote' || !this.leftSessionId) return;
+      e.preventDefault();
+      this.activePane = 'left';
+      this.updateSessionState();
+      const tr = (e.target as HTMLElement | null)?.closest<HTMLTableRowElement>('tr[data-local-path]');
+      const entry = tr
+        ? this.leftRemoteEntries.find((item) => item.fullPath === tr.dataset.localPath) ?? null
+        : null;
+      if (entry) {
+        this.selectedLeft = entry;
+        this.syncSelection('left');
+      }
+      this.openRemoteContextMenu(e.clientX, e.clientY, {
+        side: 'left',
+        sessionId: this.leftSessionId,
+        path: this.leftRemotePath,
+        selected: entry
+      });
     });
     localTbody?.addEventListener('dragstart', (e) => {
       const tr = (e.target as HTMLElement | null)?.closest<HTMLTableRowElement>('tr[data-local-path]');
@@ -1445,7 +1520,32 @@ export class SftpPanel {
       const tr = (e.target as HTMLElement | null)?.closest<HTMLTableRowElement>('tr[data-remote-path]');
       if (!tr) return;
       const entry = this.remoteEntries.find((item) => item.fullPath === tr.dataset.remotePath);
-      if (entry?.isDir) void this.refreshRemote(entry.fullPath);
+      if (!entry) return;
+      if (entry.isDir) {
+        void this.refreshRemote(entry.fullPath);
+      } else if (this.sessionId) {
+        this.openRemotePreview('right', this.sessionId, entry, false);
+      }
+    });
+    remoteTbody?.addEventListener('contextmenu', (e) => {
+      if (!this.sessionId) return;
+      e.preventDefault();
+      this.activePane = 'right';
+      this.updateSessionState();
+      const tr = (e.target as HTMLElement | null)?.closest<HTMLTableRowElement>('tr[data-remote-path]');
+      const entry = tr
+        ? this.remoteEntries.find((item) => item.fullPath === tr.dataset.remotePath) ?? null
+        : null;
+      if (entry) {
+        this.selectedRemote = entry;
+        this.syncSelection('right');
+      }
+      this.openRemoteContextMenu(e.clientX, e.clientY, {
+        side: 'right',
+        sessionId: this.sessionId,
+        path: this.remotePath,
+        selected: entry
+      });
     });
     remoteTbody?.addEventListener('dragstart', (e) => {
       const tr = (e.target as HTMLElement | null)?.closest<HTMLTableRowElement>('tr[data-remote-path]');
@@ -1546,6 +1646,15 @@ export class SftpPanel {
       }
     });
 
+    this.root.querySelector('#sftp-preview-btn')?.addEventListener('click', () => {
+      const ctx = this.getTargetRemotePane(true);
+      if (!ctx || !ctx.selected || ctx.selected.isDir) {
+        showToast('请先在远端面板选择要预览的文件');
+        return;
+      }
+      this.openRemotePreview(ctx.side, ctx.sessionId, ctx.selected, false);
+    });
+
     this.root.querySelector('#sftp-cross-btn')?.addEventListener('click', () => {
       const ctx = this.getTargetRemotePane(true);
       if (!ctx || !ctx.selected) {
@@ -1555,19 +1664,25 @@ export class SftpPanel {
       this.openCrossSendModal(ctx);
     });
 
+    this.root.querySelector('#sftp-touch-btn')?.addEventListener('click', async () => {
+      const ctx = this.getTargetRemotePane(false);
+      if (!ctx) return;
+      await this.promptCreateRemoteFile(ctx);
+    });
+
     this.root.querySelector('#sftp-mkdir-btn')?.addEventListener('click', async () => {
       const ctx = this.getTargetRemotePane(false);
       if (!ctx) return;
-      const name = window.prompt('输入新目录名称：');
-      if (!name) return;
-      try {
-        await sftpMkdir(ctx.sessionId, this.joinRemote(ctx.path, name.trim()));
-        if (ctx.side === 'left') await this.refreshLeftRemote(ctx.path);
-        else await this.refreshRemote(ctx.path);
-        showToast(`已创建远端目录：${name.trim()}`);
-      } catch (e) {
-        showToast(`创建目录失败：${String(e)}`);
+      await this.promptCreateRemoteDir(ctx);
+    });
+
+    this.root.querySelector('#sftp-rename-btn')?.addEventListener('click', async () => {
+      const ctx = this.getTargetRemotePane(true);
+      if (!ctx || !ctx.selected) {
+        showToast('请先选择要重命名的远端文件或目录');
+        return;
       }
+      await this.promptRenameRemote(ctx);
     });
 
     this.root.querySelector('#sftp-chmod-btn')?.addEventListener('click', async () => {
@@ -1576,18 +1691,7 @@ export class SftpPanel {
         showToast('请先选择远端文件或目录');
         return;
       }
-      const octal = window.prompt('输入八进制权限（如 755 或 644）：', ctx.selected.mode.toString(8));
-      if (!octal) return;
-      const mode = parseInt(octal, 8);
-      if (Number.isNaN(mode)) return;
-      try {
-        await sftpChmod(ctx.sessionId, ctx.selected.fullPath, mode);
-        if (ctx.side === 'left') await this.refreshLeftRemote(ctx.path);
-        else await this.refreshRemote(ctx.path);
-        showToast(`已更新权限为 ${octal}`);
-      } catch (e) {
-        showToast(`修改权限失败：${String(e)}`);
-      }
+      await this.promptChmodRemote(ctx);
     });
 
     this.root.querySelector('#sftp-rm-btn')?.addEventListener('click', async () => {
@@ -1596,25 +1700,239 @@ export class SftpPanel {
         showToast('请先选择远端文件或目录');
         return;
       }
-      if (!window.confirm(`确认删除远端 ${ctx.selected.name}？`)) return;
-      try {
-        await sftpRemove(ctx.sessionId, ctx.selected.fullPath, ctx.selected.isDir);
-        if (ctx.side === 'left') {
-          this.selectedLeft = null;
-          await this.refreshLeftRemote(ctx.path);
-        } else {
-          this.selectedRemote = null;
-          await this.refreshRemote(ctx.path);
-        }
-        showToast('删除完成');
-      } catch (e) {
-        showToast(`删除失败：${String(e)}`);
-      }
+      await this.promptDeleteRemote(ctx);
     });
 
     this.root.querySelector('#sftp-clear-btn')?.addEventListener('click', async () => {
       await sftpClearFinished();
       await this.refreshTransfers();
     });
+  }
+
+  private openRemotePreview(
+    side: 'left' | 'right',
+    sessionId: string,
+    entry: SftpEntry,
+    startInEdit: boolean
+  ): void {
+    const siblings = side === 'left' ? this.leftRemoteEntries : this.remoteEntries;
+    this.previewModal.open({
+      sessionId,
+      entry,
+      siblings,
+      startInEdit,
+      onDownload: (targetEntry) => {
+        if (side === 'right' && this.leftMode === 'local') {
+          void this.downloadEntry(targetEntry);
+        } else {
+          // 跨服双栏模式下仍允许从当前远端下载到本地目录
+          const localTarget = this.joinLocal(this.localPath || '.', targetEntry.name);
+          void sftpDownload(sessionId, targetEntry.fullPath, localTarget)
+            .then((tf) => {
+              this.upsertTransfer(tf);
+              showToast(`已入队下载到本地：${localTarget}`);
+            })
+            .catch((e) => showToast(`下载失败：${String(e)}`));
+        }
+      },
+      onSaved: () => {
+        if (side === 'left') void this.refreshLeftRemote(this.leftRemotePath);
+        else void this.refreshRemote(this.remotePath);
+      }
+    });
+  }
+
+  private async promptCreateRemoteFile(ctx: RemotePaneContext): Promise<void> {
+    const name = window.prompt('输入新文件名称（如 config.yaml 或 notes.md）：');
+    if (!name || !name.trim()) return;
+    const clean = name.trim();
+    const targetPath = this.joinRemote(ctx.path, clean);
+    try {
+      await sftpCreateFile(ctx.sessionId, targetPath);
+      if (ctx.side === 'left') await this.refreshLeftRemote(ctx.path);
+      else await this.refreshRemote(ctx.path);
+      const list = ctx.side === 'left' ? this.leftRemoteEntries : this.remoteEntries;
+      const created = list.find((e) => e.fullPath === targetPath);
+      showToast(`已创建远端文件：${clean}`);
+      if (created) {
+        this.openRemotePreview(ctx.side, ctx.sessionId, created, true);
+      }
+    } catch (e) {
+      showToast(`创建文件失败：${String(e)}`);
+    }
+  }
+
+  private async promptCreateRemoteDir(ctx: RemotePaneContext): Promise<void> {
+    const name = window.prompt('输入新目录名称：');
+    if (!name || !name.trim()) return;
+    try {
+      await sftpMkdir(ctx.sessionId, this.joinRemote(ctx.path, name.trim()));
+      if (ctx.side === 'left') await this.refreshLeftRemote(ctx.path);
+      else await this.refreshRemote(ctx.path);
+      showToast(`已创建远端目录：${name.trim()}`);
+    } catch (e) {
+      showToast(`创建目录失败：${String(e)}`);
+    }
+  }
+
+  private async promptRenameRemote(ctx: RemotePaneContext): Promise<void> {
+    const entry = ctx.selected;
+    if (!entry) return;
+    const nextName = window.prompt(`重命名「${entry.name}」为：`, entry.name);
+    if (!nextName || !nextName.trim() || nextName.trim() === entry.name) return;
+    const targetPath = this.joinRemote(this.parentDir(entry.fullPath), nextName.trim());
+    try {
+      await sftpRename(ctx.sessionId, entry.fullPath, targetPath);
+      if (ctx.side === 'left') await this.refreshLeftRemote(ctx.path);
+      else await this.refreshRemote(ctx.path);
+      showToast(`已重命名为：${nextName.trim()}`);
+    } catch (e) {
+      showToast(`重命名失败：${String(e)}`);
+    }
+  }
+
+  private async promptChmodRemote(ctx: RemotePaneContext): Promise<void> {
+    const entry = ctx.selected;
+    if (!entry) return;
+    const octal = window.prompt('输入八进制权限（如 755 或 644）：', entry.mode.toString(8));
+    if (!octal) return;
+    const mode = parseInt(octal, 8);
+    if (Number.isNaN(mode)) return;
+    try {
+      await sftpChmod(ctx.sessionId, entry.fullPath, mode);
+      if (ctx.side === 'left') await this.refreshLeftRemote(ctx.path);
+      else await this.refreshRemote(ctx.path);
+      showToast(`已更新权限为 ${octal}`);
+    } catch (e) {
+      showToast(`修改权限失败：${String(e)}`);
+    }
+  }
+
+  private async promptDeleteRemote(ctx: RemotePaneContext): Promise<void> {
+    const entry = ctx.selected;
+    if (!entry) return;
+    const msg = entry.isDir
+      ? `确认递归删除远端目录「${entry.name}」及其中的全部内容？（此操作不可撤销）`
+      : `确认删除远端文件「${entry.name}」？`;
+    if (!window.confirm(msg)) return;
+    try {
+      await sftpRemove(ctx.sessionId, entry.fullPath, entry.isDir, entry.isDir);
+      if (ctx.side === 'left') {
+        this.selectedLeft = null;
+        await this.refreshLeftRemote(ctx.path);
+      } else {
+        this.selectedRemote = null;
+        await this.refreshRemote(ctx.path);
+      }
+      showToast('删除完成');
+    } catch (e) {
+      showToast(`删除失败：${String(e)}`);
+    }
+  }
+
+  /** 在光标位置弹出远端文件管理右键菜单（自动避开窗口边缘裁切） */
+  private openRemoteContextMenu(x: number, y: number, ctx: RemotePaneContext): void {
+    this.closePopupMenu();
+    const entry = ctx.selected;
+    const menu = document.createElement('div');
+    menu.className = 'sftp-root-menu sftp-ctx-menu';
+
+    const items: string[] = [];
+    if (entry) {
+      if (entry.isDir) {
+        items.push(`<button type="button" class="sftp-root-item" data-ctx="open"><span class="sftp-root-item-label">打开目录</span></button>`);
+      } else {
+        items.push(`<button type="button" class="sftp-root-item" data-ctx="preview"><span class="sftp-root-item-label">预览文件</span><span class="sftp-root-item-path">双击</span></button>`);
+        items.push(`<button type="button" class="sftp-root-item" data-ctx="edit"><span class="sftp-root-item-label">编辑文本</span></button>`);
+      }
+      items.push('<div class="sftp-root-sep"></div>');
+      items.push(`<button type="button" class="sftp-root-item" data-ctx="download"><span class="sftp-root-item-label">${entry.isDir ? '下载目录到本地' : '下载到本地'}</span></button>`);
+      items.push(`<button type="button" class="sftp-root-item" data-ctx="cross"><span class="sftp-root-item-label">跨服务器发送…</span></button>`);
+      items.push(`<button type="button" class="sftp-root-item" data-ctx="copy-path"><span class="sftp-root-item-label">复制完整路径</span></button>`);
+      items.push('<div class="sftp-root-sep"></div>');
+      items.push(`<button type="button" class="sftp-root-item" data-ctx="rename"><span class="sftp-root-item-label">重命名…</span></button>`);
+      items.push(`<button type="button" class="sftp-root-item" data-ctx="chmod"><span class="sftp-root-item-label">修改权限…</span><span class="sftp-root-item-path">${esc(entry.mode.toString(8))}</span></button>`);
+      items.push(`<button type="button" class="sftp-root-item danger" data-ctx="delete"><span class="sftp-root-item-label">${entry.isDir ? '递归删除目录…' : '删除文件…'}</span></button>`);
+      items.push('<div class="sftp-root-sep"></div>');
+    }
+    items.push(`<button type="button" class="sftp-root-item" data-ctx="touch"><span class="sftp-root-item-label">新建文件…</span></button>`);
+    items.push(`<button type="button" class="sftp-root-item" data-ctx="mkdir"><span class="sftp-root-item-label">新建目录…</span></button>`);
+    items.push(`<button type="button" class="sftp-root-item" data-ctx="refresh"><span class="sftp-root-item-label">刷新目录</span></button>`);
+
+    menu.innerHTML = items.join('');
+    document.body.appendChild(menu);
+    this.activeMenuEl = menu;
+
+    const mr = menu.getBoundingClientRect();
+    const left = Math.min(Math.max(8, x), Math.max(8, window.innerWidth - mr.width - 8));
+    const top = Math.min(Math.max(8, y), Math.max(8, window.innerHeight - mr.height - 8));
+    menu.style.left = `${left}px`;
+    menu.style.top = `${top}px`;
+
+    menu.querySelectorAll<HTMLButtonElement>('[data-ctx]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const action = btn.dataset.ctx!;
+        this.closePopupMenu();
+        if (action === 'open' && entry?.isDir) {
+          if (ctx.side === 'left') await this.refreshLeftRemote(entry.fullPath);
+          else await this.refreshRemote(entry.fullPath);
+        } else if (action === 'preview' && entry && !entry.isDir) {
+          this.openRemotePreview(ctx.side, ctx.sessionId, entry, false);
+        } else if (action === 'edit' && entry && !entry.isDir) {
+          this.openRemotePreview(ctx.side, ctx.sessionId, entry, true);
+        } else if (action === 'download' && entry) {
+          if (ctx.side === 'right' && this.leftMode === 'local') {
+            await this.downloadEntry(entry);
+          } else {
+            const target = this.joinLocal(this.localPath || '.', entry.name);
+            if (entry.isDir) {
+              await sftpDownloadDir(ctx.sessionId, entry.fullPath, target)
+                .then((s) => showToast(`目录下载已入队：${s.queuedFiles} 个文件`))
+                .catch((err) => showToast(`下载失败：${String(err)}`));
+            } else {
+              await sftpDownload(ctx.sessionId, entry.fullPath, target)
+                .then((tf) => {
+                  this.upsertTransfer(tf);
+                  showToast(`已入队下载到本地：${target}`);
+                })
+                .catch((err) => showToast(`下载失败：${String(err)}`));
+            }
+          }
+        } else if (action === 'cross' && entry) {
+          this.openCrossSendModal(ctx);
+        } else if (action === 'copy-path' && entry) {
+          try {
+            await navigator.clipboard.writeText(entry.fullPath);
+            showToast('已复制完整路径');
+          } catch {
+            showToast(entry.fullPath);
+          }
+        } else if (action === 'rename' && entry) {
+          await this.promptRenameRemote(ctx);
+        } else if (action === 'chmod' && entry) {
+          await this.promptChmodRemote(ctx);
+        } else if (action === 'delete' && entry) {
+          await this.promptDeleteRemote(ctx);
+        } else if (action === 'touch') {
+          await this.promptCreateRemoteFile(ctx);
+        } else if (action === 'mkdir') {
+          await this.promptCreateRemoteDir(ctx);
+        } else if (action === 'refresh') {
+          if (ctx.side === 'left') await this.refreshLeftRemote(ctx.path);
+          else await this.refreshRemote(ctx.path);
+        }
+      });
+    });
+
+    this.onDocPointerDown = (ev: PointerEvent) => {
+      const target = ev.target as Node | null;
+      if (target && menu.contains(target)) return;
+      this.closePopupMenu();
+    };
+    this.onDocKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') this.closePopupMenu();
+    };
+    document.addEventListener('pointerdown', this.onDocPointerDown, true);
+    document.addEventListener('keydown', this.onDocKeyDown, true);
   }
 }

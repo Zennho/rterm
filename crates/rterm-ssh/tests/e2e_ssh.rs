@@ -13,9 +13,10 @@ use std::time::Duration;
 use async_trait::async_trait;
 use rterm_auth::{AuthCallback, AutoAcceptHostKeyCallback, verify_host_key};
 use rterm_core::{
-    AuthChallenge, AuthFallbackChain, AuthMethod, ChallengeAnswer, ConflictPolicy, FileSecretStore,
-    HostConfig, HostKeyVerdict, MemorySecretStore, MonitorConfig, RtermResult, TransferDirection,
-    TransferStatus, TunnelRule, TunnelType, X11ForwardConfig,
+    AuthChallenge, AuthFallbackChain, AuthMethod, ChallengeAnswer, ConflictPolicy,
+    FilePreviewKind, FilePreviewMode, FileSecretStore, HostConfig, HostKeyVerdict,
+    MemorySecretStore, MonitorConfig, RtermResult, TransferDirection, TransferStatus, TunnelRule,
+    TunnelType, X11ForwardConfig,
 };
 use rterm_sftp::TransferManager;
 use rterm_ssh::SessionManager;
@@ -497,6 +498,68 @@ impl russh_sftp::server::Handler for MemSftp {
         attrs.size = Some(data.len() as u64);
         attrs.permissions = Some(0o100000 | (*self.modes.get(&p).unwrap_or(&0o644) & 0o7777));
         Ok(Attrs { id, attrs })
+    }
+
+    async fn lstat(&mut self, id: u32, path: SftpString) -> Result<Attrs, Self::Error> {
+        self.stat(id, path).await
+    }
+
+    async fn remove(&mut self, id: u32, filename: SftpString) -> Result<Status, Self::Error> {
+        let p = Self::norm_path(&filename.to_string());
+        if self.files.remove(&p).is_none() {
+            return Err(StatusCode::NoSuchFile);
+        }
+        self.modes.remove(&p);
+        Ok(Status {
+            id,
+            status_code: StatusCode::Ok,
+            error_message: "Ok".into(),
+            language_tag: "en-US".into(),
+        })
+    }
+
+    async fn rmdir(&mut self, id: u32, path: SftpString) -> Result<Status, Self::Error> {
+        let p = Self::norm_path(&path.to_string());
+        let has_child = self
+            .files
+            .keys()
+            .any(|k| Self::parent_of(k) == p)
+            || self.dirs.iter().any(|d| d != &p && Self::parent_of(d) == p);
+        if has_child {
+            return Err(StatusCode::Failure);
+        }
+        if !self.dirs.remove(&p) {
+            return Err(StatusCode::NoSuchFile);
+        }
+        Ok(Status {
+            id,
+            status_code: StatusCode::Ok,
+            error_message: "Ok".into(),
+            language_tag: "en-US".into(),
+        })
+    }
+
+    async fn rename(
+        &mut self,
+        id: u32,
+        oldpath: SftpString,
+        newpath: SftpString,
+    ) -> Result<Status, Self::Error> {
+        let old = Self::norm_path(&oldpath.to_string());
+        let new = Self::norm_path(&newpath.to_string());
+        if let Some(data) = self.files.remove(&old) {
+            self.files.insert(new.clone(), data);
+            if let Some(m) = self.modes.remove(&old) {
+                self.modes.insert(new, m);
+            }
+            return Ok(Status {
+                id,
+                status_code: StatusCode::Ok,
+                error_message: "Ok".into(),
+                language_tag: "en-US".into(),
+            });
+        }
+        Err(StatusCode::NoSuchFile)
     }
 
     async fn setstat(
@@ -1843,4 +1906,186 @@ async fn e2e_ssh_tunnels_local_remote_dynamic_realtime_stats_and_cleanup() {
             .is_err(),
         "断开 SSH 会话后本地隧道监听端口应已关闭"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_remote_file_management_and_preview() {
+    let tmp = tempfile::tempdir().unwrap();
+    let kh_path = tmp.path().join("known_hosts");
+
+    let client_key = PrivateKey::random(&mut safe_rng(), Algorithm::Ed25519).unwrap();
+    let (ssh_addr, _hk, _) =
+        spawn_test_server(client_key.public_key().clone(), None, Arc::new(AtomicBool::new(false)))
+            .await;
+
+    let host = HostConfig {
+        id: "h-preview".into(),
+        name: "preview-node".into(),
+        group: "test".into(),
+        host: "127.0.0.1".into(),
+        port: ssh_addr.port(),
+        username: "ops".into(),
+        auth_chain: AuthFallbackChain {
+            methods: vec![AuthMethod::Password {
+                credential_ref: None,
+                save_to_keyring: false,
+            }],
+            stop_on_cancel: true,
+        },
+        proxy_jump: None,
+        x11: X11ForwardConfig::default(),
+        monitor: MonitorConfig {
+            enabled: false,
+            interval_secs: 5,
+        },
+        remote_root: Some("/".into()),
+        keepalive_secs: 30,
+    };
+
+    let manager = SessionManager::with_known_hosts(kh_path);
+    let secrets: Arc<dyn rterm_core::SecretStore> = Arc::new(MemorySecretStore::new());
+    let info = manager
+        .connect_host(
+            host.clone(),
+            std::slice::from_ref(&host),
+            secrets,
+            Arc::new(AutoAcceptHostKeyCallback {
+                trust_unknown: true,
+                password: Some("rterm-pass".into()),
+                otp_responses: vec![],
+            }),
+            |_| {},
+            |_, _, _| {},
+            80,
+            24,
+            None,
+        )
+        .await
+        .unwrap();
+
+    let sftp = manager.get_or_open_sftp(&info.session_id).await.unwrap();
+
+    // 1. 新建空文件 + 在线写入并保留权限
+    sftp.create_dir_all("/workspace/nested").await.unwrap();
+    sftp.create_file("/workspace/app.conf").await.unwrap();
+    sftp.chmod("/workspace/app.conf", 0o640).await.unwrap();
+    let updated = sftp
+        .write_text_file("/workspace/app.conf", "host=127.0.0.1\nport=8080\n", None)
+        .await
+        .unwrap();
+    assert_eq!(updated.mode, 0o640);
+    assert_eq!(updated.size, 25);
+
+    // 2. 文本预览
+    let preview = sftp
+        .read_file_preview("/workspace/app.conf", FilePreviewMode::Auto)
+        .await
+        .unwrap();
+    assert_eq!(preview.kind, FilePreviewKind::Text);
+    assert!(preview.editable);
+    assert!(!preview.truncated);
+    assert_eq!(
+        preview.text_content.as_deref(),
+        Some("host=127.0.0.1\nport=8080\n")
+    );
+
+    // 3. 大文本文件首/尾切片预览
+    let mut big_log = String::new();
+    for i in 0..9000 {
+        big_log.push_str(&format!("line-{i:05} payload-abcdefghijklmnopqrstuvwxyz\n"));
+    }
+    let big_bytes = big_log.len() as u64;
+    assert!(big_bytes > 256 * 1024);
+    let tm = TransferManager::new(2, 0);
+    let local_log = tmp.path().join("server.log");
+    std::fs::write(&local_log, &big_log).unwrap();
+    let up = tm
+        .enqueue_upload(
+            info.session_id.clone(),
+            sftp.clone(),
+            local_log,
+            "/workspace/server.log".into(),
+            ConflictPolicy::Overwrite,
+            |_| {},
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    assert_eq!(
+        tm.list_transfers()
+            .await
+            .into_iter()
+            .find(|t| t.id == up.id)
+            .unwrap()
+            .status,
+        TransferStatus::Completed
+    );
+
+    let tail_preview = sftp
+        .read_file_preview("/workspace/server.log", FilePreviewMode::Tail)
+        .await
+        .unwrap();
+    assert_eq!(tail_preview.kind, FilePreviewKind::Text);
+    assert!(tail_preview.truncated);
+    assert!(tail_preview.from_tail);
+    assert!(!tail_preview.editable);
+    assert!(tail_preview.text_content.unwrap().contains("line-08999"));
+
+    // 4. 图片 PNG 预览与二进制 Hex Dump 预览
+    let png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01";
+    let local_png = tmp.path().join("tiny.png");
+    std::fs::write(&local_png, png_bytes).unwrap();
+    tm.enqueue_upload(
+        info.session_id.clone(),
+        sftp.clone(),
+        local_png,
+        "/workspace/tiny.png".into(),
+        ConflictPolicy::Overwrite,
+        |_| {},
+    )
+    .await
+    .unwrap();
+    let local_bin = tmp.path().join("fw.bin");
+    std::fs::write(&local_bin, b"\x7fELF\x02\x01\x01\x00demo-firmware").unwrap();
+    tm.enqueue_upload(
+        info.session_id.clone(),
+        sftp.clone(),
+        local_bin,
+        "/workspace/nested/fw.bin".into(),
+        ConflictPolicy::Overwrite,
+        |_| {},
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let img_preview = sftp
+        .read_file_preview("/workspace/tiny.png", FilePreviewMode::Auto)
+        .await
+        .unwrap();
+    assert_eq!(img_preview.kind, FilePreviewKind::Image);
+    assert_eq!(img_preview.mime, "image/png");
+    assert!(img_preview.binary_base64.is_some());
+
+    let bin_preview = sftp
+        .read_file_preview("/workspace/nested/fw.bin", FilePreviewMode::Auto)
+        .await
+        .unwrap();
+    assert_eq!(bin_preview.kind, FilePreviewKind::Binary);
+    assert!(bin_preview.hex_dump.unwrap().contains("7f 45 4c 46"));
+
+    // 5. 重命名
+    sftp.rename("/workspace/app.conf", "/workspace/app.ini")
+        .await
+        .unwrap();
+    assert!(sftp.stat_entry("/workspace/app.ini").await.is_ok());
+
+    // 6. 拒绝递归删除根目录，并验证非空目录递归删除成功
+    assert!(sftp.remove_dir_all("/").await.is_err());
+    let removed = sftp.remove_dir_all("/workspace").await.unwrap();
+    assert!(removed >= 6);
+    let (_, root_after) = sftp.list_dir("/").await.unwrap();
+    assert!(!root_after.iter().any(|e| e.name == "workspace"));
+
+    manager.disconnect(&info.session_id).await.unwrap();
 }

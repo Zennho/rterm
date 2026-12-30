@@ -67,6 +67,27 @@ export interface SftpEntry {
   mtimeSecs: number;
 }
 
+export type FilePreviewKind = 'text' | 'image' | 'pdf' | 'audio' | 'video' | 'binary' | 'tooLarge';
+export type FilePreviewMode = 'auto' | 'head' | 'tail';
+
+export interface RemoteFilePreview {
+  path: string;
+  name: string;
+  size: number;
+  mode: number;
+  permsText: string;
+  mtimeSecs: number;
+  mime: string;
+  kind: FilePreviewKind;
+  truncated: boolean;
+  fromTail: boolean;
+  editable: boolean;
+  readBytes: number;
+  textContent?: string | null;
+  binaryBase64?: string | null;
+  hexDump?: string | null;
+}
+
 export interface DirListing {
   path: string;
   entries: SftpEntry[];
