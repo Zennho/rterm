@@ -2,6 +2,14 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 规范与语义化版本控制（SemVer）。
 
+## [0.1.8] - 2026-12-30
+
+### 新增与优化 (Added & Changed)
+- **SSH 端口隧道引擎与生命周期管理**：`rterm-core` 向后兼容扩展 `TunnelRule` 模型（新增 `autoStart`、`activeConnections`、`actualBindPort`、`sessionId`）；`rterm-ssh` 新增透明双向流计数器 `CountingStream` 与 RAII 连接守卫 `ActiveConnGuard` 实现长连接实时流量与活跃连接统计，支持 `bindPort = 0` 随机端口自动分配与统一参数校验 `validate_tunnel_rule`；所有隧道绑定宿主 SSH 会话取消令牌，会话断开或停止时自动级联回收监听端口与活跃连接。
+- **隧道 Tauri IPC 增强**：升级 `tunnels_list`、`tunnels_add`（支持编辑并热重启运行中隧道）与 `tunnels_toggle`（支持指定承载会话），新增 `tunnels_start_auto_for_session` 自动开启连接时自启隧道。
+- **可视化隧道弹窗与实时控制台**：新增 `TunnelModal`（Local `-L` / Remote `-R` / Dynamic SOCKS5 `-D` 三模式卡片、实时拓扑预览、常用服务模板、自定义绑定/目标地址、连接自启开关、等效 OpenSSH 命令预览与复制）；重构 `TunnelsView` 提供 KPI 统计、模式筛选、点击复制入口地址、每 1.5s 实时刷新及未连接主机自动拉起连接；顶栏新增「隧道 · N」状态胶囊，`⌘K` 新增新建隧道入口。
+- **测试覆盖**：新增 `rterm-core` 旧版 `TunnelRule` JSON 向后兼容与 `autoStart` 持久化单测，以及 `rterm-ssh` 真实 `russh` 服务端端到端 `-L` / `-R` / `-D`、随机端口、实时统计与断线回收集成测试。
+
 ## [0.1.7] - 2026-12-29
 
 ### 新增与优化 (Added & Changed)

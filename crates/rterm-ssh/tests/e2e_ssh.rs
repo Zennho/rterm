@@ -31,6 +31,7 @@ use russh_sftp::protocol::{
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
+use tokio_util::sync::CancellationToken;
 
 #[derive(Clone)]
 struct TestServer {
@@ -51,6 +52,7 @@ impl russh::server::Server for TestServer {
             last_x11_cookie: Arc::clone(&self.last_x11_cookie),
             channels: Arc::new(Mutex::new(HashMap::new())),
             shell_channels: HashSet::new(),
+            remote_listeners: Arc::new(Mutex::new(HashMap::new())),
             ki_round: 0,
         }
     }
@@ -63,6 +65,7 @@ struct TestServerHandler {
     last_x11_cookie: Arc<Mutex<Option<String>>>,
     channels: Arc<Mutex<HashMap<ChannelId, Channel<Msg>>>>,
     shell_channels: HashSet<ChannelId>,
+    remote_listeners: Arc<Mutex<HashMap<u32, CancellationToken>>>,
     ki_round: usize,
 }
 
@@ -145,6 +148,73 @@ impl russh::server::Handler for TestServerHandler {
             }
         });
         Ok(())
+    }
+
+    async fn tcpip_forward(
+        &mut self,
+        address: &str,
+        port: &mut u32,
+        session: &mut Session,
+    ) -> Result<bool, Self::Error> {
+        let bind_addr = if address.is_empty() { "127.0.0.1" } else { address };
+        let Ok(listener) = TcpListener::bind((bind_addr, *port as u16)).await else {
+            return Ok(false);
+        };
+        let bound_port = listener.local_addr().map(|a| a.port() as u32).unwrap_or(*port);
+        *port = bound_port;
+
+        let cancel = CancellationToken::new();
+        self.remote_listeners
+            .lock()
+            .await
+            .insert(bound_port, cancel.clone());
+        let handle = session.handle();
+        let bind_owned = bind_addr.to_owned();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    res = listener.accept() => {
+                        let Ok((mut tcp, peer)) = res else { break };
+                        let h = handle.clone();
+                        let b = bind_owned.clone();
+                        let c = cancel.clone();
+                        tokio::spawn(async move {
+                            if let Ok(ch) = h
+                                .channel_open_forwarded_tcpip(
+                                    b,
+                                    bound_port,
+                                    peer.ip().to_string(),
+                                    peer.port() as u32,
+                                )
+                                .await
+                            {
+                                let mut stream = ch.into_stream();
+                                tokio::select! {
+                                    _ = c.cancelled() => {}
+                                    _ = tokio::io::copy_bidirectional(&mut tcp, &mut stream) => {}
+                                }
+                            }
+                        });
+                    }
+                }
+            }
+        });
+        Ok(true)
+    }
+
+    async fn cancel_tcpip_forward(
+        &mut self,
+        _address: &str,
+        port: u32,
+        _session: &mut Session,
+    ) -> Result<bool, Self::Error> {
+        if let Some(cancel) = self.remote_listeners.lock().await.remove(&port) {
+            cancel.cancel();
+            Ok(true)
+        } else {
+            Ok(false)
+        }
     }
 
     async fn pty_request(
@@ -796,8 +866,12 @@ async fn e2e_password_pubkey_2fa_proxyjump_sftp_x11_and_tunnels() {
         bind_port: free_local_port,
         target_host: "127.0.0.1".into(),
         target_port: echo_addr.port(),
+        auto_start: false,
         active: true,
         bytes_forwarded: 0,
+        active_connections: 0,
+        actual_bind_port: None,
+        session_id: None,
     };
     manager.start_tunnel_rule(rule_l).await.unwrap();
     let mut lt = tokio::net::TcpStream::connect(("127.0.0.1", free_local_port))
@@ -821,8 +895,12 @@ async fn e2e_password_pubkey_2fa_proxyjump_sftp_x11_and_tunnels() {
         bind_port: free_socks_port,
         target_host: "*".into(),
         target_port: 0,
+        auto_start: false,
         active: true,
         bytes_forwarded: 0,
+        active_connections: 0,
+        actual_bind_port: None,
+        session_id: None,
     };
     manager.start_tunnel_rule(rule_d).await.unwrap();
     let mut sc = tokio::net::TcpStream::connect(("127.0.0.1", free_socks_port))
@@ -1533,4 +1611,236 @@ async fn e2e_cross_server_sftp_direct_transfer_resume_and_dir() {
 
     manager.disconnect(&info_a.session_id).await.unwrap();
     manager.disconnect(&info_b.session_id).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_ssh_tunnels_local_remote_dynamic_realtime_stats_and_cleanup() {
+    let tmp = tempfile::tempdir().unwrap();
+    let kh_path = tmp.path().join("known_hosts");
+
+    // 启动本地 TCP Echo 目标服务（同时供 -L、-R、-D 隧道验证）
+    let echo_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let echo_addr = echo_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = echo_listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = s.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    if s.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let client_key = PrivateKey::random(&mut safe_rng(), Algorithm::Ed25519).unwrap();
+    let (ssh_addr, _hk, _) =
+        spawn_test_server(client_key.public_key().clone(), None, Arc::new(AtomicBool::new(false)))
+            .await;
+
+    let host = HostConfig {
+        id: "h-tunnel".into(),
+        name: "tunnel-bastion".into(),
+        group: "tunnel-test".into(),
+        host: "127.0.0.1".into(),
+        port: ssh_addr.port(),
+        username: "ops".into(),
+        auth_chain: AuthFallbackChain {
+            methods: vec![AuthMethod::Password {
+                credential_ref: None,
+                save_to_keyring: false,
+            }],
+            stop_on_cancel: true,
+        },
+        proxy_jump: None,
+        x11: X11ForwardConfig::default(),
+        monitor: MonitorConfig {
+            enabled: false,
+            interval_secs: 5,
+        },
+        remote_root: Some("/".into()),
+        keepalive_secs: 30,
+    };
+
+    let manager = SessionManager::with_known_hosts(kh_path);
+    let secrets: Arc<dyn rterm_core::SecretStore> = Arc::new(MemorySecretStore::new());
+    let info = manager
+        .connect_host(
+            host.clone(),
+            std::slice::from_ref(&host),
+            secrets,
+            Arc::new(AutoAcceptHostKeyCallback {
+                trust_unknown: true,
+                password: Some("rterm-pass".into()),
+                otp_responses: vec![],
+            }),
+            |_| {},
+            |_, _, _| {},
+            80,
+            24,
+            None,
+        )
+        .await
+        .expect("连接隧道测试主机应成功");
+
+    // 1. 验证 Local (-L) 自动分配端口、长连接实时流量与活跃连接计数
+    let rule_l = TunnelRule {
+        id: "tn-e2e-local".into(),
+        name: "Local Ephemeral".into(),
+        tunnel_type: TunnelType::Local,
+        host_id: host.id.clone(),
+        bind_host: "127.0.0.1".into(),
+        bind_port: 0,
+        target_host: "127.0.0.1".into(),
+        target_port: echo_addr.port(),
+        auto_start: true,
+        active: false,
+        bytes_forwarded: 0,
+        active_connections: 0,
+        actual_bind_port: None,
+        session_id: None,
+    };
+    let started_l = manager.start_tunnel_rule(rule_l).await.unwrap();
+    let local_port = started_l.actual_bind_port.expect("bind_port=0 应返回系统分配的真实端口");
+    assert!(local_port > 0);
+    assert_eq!(started_l.session_id.as_deref(), Some(info.session_id.as_str()));
+
+    let mut lt = tokio::net::TcpStream::connect(("127.0.0.1", local_port))
+        .await
+        .unwrap();
+    lt.write_all(b"realtime-bytes-check").await.unwrap();
+    let mut rbuf = [0u8; 20];
+    lt.read_exact(&mut rbuf).await.unwrap();
+    assert_eq!(&rbuf, b"realtime-bytes-check");
+
+    // 连接仍保持打开时即应观测到实时字节数 >= 40（去程 20 + 回程 20）且 active_connections == 1
+    let live_snap = manager
+        .active_tunnel_snapshots()
+        .await
+        .into_iter()
+        .find(|t| t.id == "tn-e2e-local")
+        .unwrap();
+    assert_eq!(live_snap.active_connections, 1);
+    assert!(
+        live_snap.bytes_forwarded >= 40,
+        "长连接未关闭前即应实时统计转发流量，当前为 {}",
+        live_snap.bytes_forwarded
+    );
+    drop(lt);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let after_close_snap = manager
+        .active_tunnel_snapshots()
+        .await
+        .into_iter()
+        .find(|t| t.id == "tn-e2e-local")
+        .unwrap();
+    assert_eq!(after_close_snap.active_connections, 0);
+
+    // 2. 验证 Remote (-R) 反向端口转发与实时统计
+    let rule_r = TunnelRule {
+        id: "tn-e2e-remote".into(),
+        name: "Remote Reverse".into(),
+        tunnel_type: TunnelType::Remote,
+        host_id: host.id.clone(),
+        bind_host: "127.0.0.1".into(),
+        bind_port: 0,
+        target_host: "127.0.0.1".into(),
+        target_port: echo_addr.port(),
+        auto_start: false,
+        active: false,
+        bytes_forwarded: 0,
+        active_connections: 0,
+        actual_bind_port: None,
+        session_id: None,
+    };
+    let started_r = manager.start_tunnel_rule(rule_r).await.unwrap();
+    let remote_port = started_r
+        .actual_bind_port
+        .expect("Remote (-R) bind_port=0 应返回远端分配的真实监听端口");
+    assert!(remote_port > 0);
+
+    let mut rt = tokio::net::TcpStream::connect(("127.0.0.1", remote_port))
+        .await
+        .unwrap();
+    rt.write_all(b"reverse-tunnel-ok").await.unwrap();
+    let mut rev_buf = [0u8; 17];
+    rt.read_exact(&mut rev_buf).await.unwrap();
+    assert_eq!(&rev_buf, b"reverse-tunnel-ok");
+
+    let remote_snap = manager
+        .active_tunnel_snapshots()
+        .await
+        .into_iter()
+        .find(|t| t.id == "tn-e2e-remote")
+        .unwrap();
+    assert_eq!(remote_snap.active_connections, 1);
+    assert!(remote_snap.bytes_forwarded >= 34);
+    drop(rt);
+
+    // 3. 验证 Dynamic SOCKS5 (-D) 自动端口与实时流量
+    let rule_d = TunnelRule {
+        id: "tn-e2e-dynamic".into(),
+        name: "Dynamic Socks5".into(),
+        tunnel_type: TunnelType::Dynamic,
+        host_id: host.id.clone(),
+        bind_host: "127.0.0.1".into(),
+        bind_port: 0,
+        target_host: "*".into(),
+        target_port: 0,
+        auto_start: false,
+        active: false,
+        bytes_forwarded: 0,
+        active_connections: 0,
+        actual_bind_port: None,
+        session_id: None,
+    };
+    let started_d = manager.start_tunnel_rule(rule_d).await.unwrap();
+    let socks_port = started_d.actual_bind_port.unwrap();
+    assert!(socks_port > 0);
+
+    let mut sc = tokio::net::TcpStream::connect(("127.0.0.1", socks_port))
+        .await
+        .unwrap();
+    sc.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+    let mut srep = [0u8; 2];
+    sc.read_exact(&mut srep).await.unwrap();
+    assert_eq!(srep, [0x05, 0x00]);
+    let mut req = vec![0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1];
+    req.extend_from_slice(&echo_addr.port().to_be_bytes());
+    sc.write_all(&req).await.unwrap();
+    let mut crep = [0u8; 10];
+    sc.read_exact(&mut crep).await.unwrap();
+    assert_eq!(crep[1], 0x00);
+    sc.write_all(b"socks5-live").await.unwrap();
+    let mut sbuf = [0u8; 11];
+    sc.read_exact(&mut sbuf).await.unwrap();
+    assert_eq!(&sbuf, b"socks5-live");
+    drop(sc);
+
+    let dyn_snap = manager
+        .active_tunnel_snapshots()
+        .await
+        .into_iter()
+        .find(|t| t.id == "tn-e2e-dynamic")
+        .unwrap();
+    assert!(dyn_snap.bytes_forwarded >= 22);
+
+    // 4. 验证断开 SSH 会话后，自动级联停止并清理全部关联隧道与本地监听器
+    assert_eq!(manager.active_tunnel_snapshots().await.len(), 3);
+    manager.disconnect(&info.session_id).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(
+        manager.active_tunnel_snapshots().await.is_empty(),
+        "断开 SSH 会话后应自动清理所有关联隧道"
+    );
+    assert!(
+        tokio::net::TcpStream::connect(("127.0.0.1", local_port))
+            .await
+            .is_err(),
+        "断开 SSH 会话后本地隧道监听端口应已关闭"
+    );
 }

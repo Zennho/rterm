@@ -62,6 +62,7 @@ fn main() {
             commands::tunnels_list,
             commands::tunnels_add,
             commands::tunnels_toggle,
+            commands::tunnels_start_auto_for_session,
             commands::tunnels_remove,
             commands::vault_list_keys,
             commands::vault_generate_ed25519,

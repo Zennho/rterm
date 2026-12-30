@@ -27,7 +27,10 @@ import {
   subscribeEvents,
   subscribeWindowDragDrop,
   terminalResize,
-  terminalWrite
+  terminalWrite,
+  tunnelsList,
+  tunnelsStartAutoForSession,
+  tunnelsToggle
 } from './api/tauri';
 import type {
   AppSettings,
@@ -38,7 +41,8 @@ import type {
   SerialProfile,
   SerialSessionInfo,
   SessionEvent,
-  SessionInfo
+  SessionInfo,
+  TunnelRule
 } from './api/types';
 import { HandshakeModal } from './components/HandshakeModal';
 import { HostModal } from './components/HostModal';
@@ -47,7 +51,8 @@ import { BAUD_PRESETS, SerialModal } from './components/SerialModal';
 import { renderSettingsView } from './components/SettingsView';
 import { SftpPanel, type SftpSessionOption } from './components/SftpPanel';
 import { createManagedTerminal, type ManagedTerminal } from './components/TerminalView';
-import { renderTunnelsView } from './components/TunnelsView';
+import { TunnelModal } from './components/TunnelModal';
+import { mountTunnelsView } from './components/TunnelsView';
 import { UpdateManager, type UpdateState } from './components/UpdateManager';
 import { renderVaultView } from './components/VaultView';
 import { esc, fmtBytes, showToast } from './utils';
@@ -233,15 +238,19 @@ class RtermApp {
   private sftpOpen = true;
   private monitorOpen = true;
   private x11ActiveCount = 0;
+  private activeTunnelCount = 0;
+  private currentView: 'workspace' | 'vault' | 'tunnels' | 'settings' = 'workspace';
   private statusbarTimer: number | null = null;
 
   private monitor: MonitorPanel;
   private sftp: SftpPanel;
   private hostModal: HostModal;
   private serialModal: SerialModal;
+  private tunnelModal: TunnelModal;
   private handshakeModal: HandshakeModal;
   private updater: UpdateManager;
   private unlistenSettingsUpdate: (() => void) | null = null;
+  private unmountTunnelsView: (() => void) | null = null;
 
   constructor() {
     this.monitor = new MonitorPanel(document.getElementById('monitor-panel')!);
@@ -294,6 +303,17 @@ class RtermApp {
         this.serialProfiles = this.serialProfiles.filter((p) => p.id !== deletedId);
         this.renderHosts();
         showToast('串口配置已删除');
+      }
+    );
+    this.tunnelModal = new TunnelModal(
+      document.getElementById('modal-tunnel')!,
+      (saved, startAfter) => {
+        void this.handleTunnelSaved(saved, startAfter);
+      },
+      () => {
+        showToast('隧道规则已删除');
+        void this.refreshTunnelBadge();
+        if (this.currentView === 'tunnels') this.remountTunnelsView();
       }
     );
     this.handshakeModal = new HandshakeModal(document.getElementById('modal-handshake')!);
@@ -379,6 +399,7 @@ class RtermApp {
     this.renderTabs();
     this.renderTerminals();
     this.updateStatusbar();
+    void this.refreshTunnelBadge();
 
     await this.updater.init();
     this.updater.startAutoCheckSchedule(() => this.settings.autoUpdate);
@@ -543,6 +564,7 @@ class RtermApp {
         }
       } else {
         tab.mainTerm.term.writeln(`\r\n\x1b[33m[连接已断开] ${evt.reason}\x1b[0m`);
+        void this.refreshTunnelBadge();
       }
     }
   }
@@ -605,17 +627,96 @@ class RtermApp {
     });
   }
 
+  private getConnectedHostMap(): Map<string, SessionInfo> {
+    const map = new Map<string, SessionInfo>();
+    for (const tab of this.sessions.values()) {
+      if (tab.kind === 'ssh') {
+        map.set(tab.info.hostId, tab.info);
+      }
+    }
+    return map;
+  }
+
+  private openTunnelModal(rule: TunnelRule | null): void {
+    const connectedMap = this.getConnectedHostMap();
+    const activeTab = this.activeSessionId ? this.sessions.get(this.activeSessionId) : null;
+    const preferredHostId = activeTab?.kind === 'ssh' ? activeTab.info.hostId : undefined;
+    this.tunnelModal.open(rule, this.hosts, new Set(connectedMap.keys()), preferredHostId);
+  }
+
+  private async handleTunnelSaved(saved: TunnelRule, startAfter: boolean): Promise<void> {
+    if (startAfter) {
+      let session = this.getConnectedHostMap().get(saved.hostId) ?? null;
+      if (!session) {
+        const host = this.hosts.find((h) => h.id === saved.hostId);
+        if (host) {
+          showToast(`正在连接 ${host.name} 以开启隧道…`);
+          session = await this.connectToHost(host, { switchToWorkspace: false });
+        }
+      }
+      if (session) {
+        try {
+          const started = await tunnelsToggle(saved.id, true, session.sessionId);
+          const port = started.actualBindPort ?? started.bindPort;
+          showToast(`隧道「${started.name}」已开启 (${started.bindHost}:${port})`);
+        } catch (e) {
+          showToast(`隧道已保存，但启动失败：${String(e)}`);
+        }
+      }
+    } else {
+      showToast(`隧道规则「${saved.name}」已保存`);
+    }
+    await this.refreshTunnelBadge();
+    if (this.currentView === 'tunnels') this.remountTunnelsView();
+  }
+
+  private updateTunnelBadge(count: number): void {
+    this.activeTunnelCount = count;
+    const label = document.getElementById('tunnel-pill-label');
+    const pill = document.getElementById('btn-tunnel-status');
+    const badge = document.getElementById('rail-x11-badge');
+    if (label) label.textContent = `隧道 · ${count}`;
+    pill?.classList.toggle('pulsing', count > 0);
+    if (badge) badge.style.display = this.x11ActiveCount > 0 || this.activeTunnelCount > 0 ? 'block' : 'none';
+  }
+
+  private async refreshTunnelBadge(): Promise<void> {
+    try {
+      const list = await tunnelsList();
+      this.updateTunnelBadge(list.filter((t) => t.active).length);
+    } catch {
+      // 忽略刷新异常
+    }
+  }
+
+  private remountTunnelsView(): void {
+    this.unmountTunnelsView?.();
+    this.unmountTunnelsView = mountTunnelsView(document.getElementById('tunnels-content')!, {
+      getHosts: () => this.hosts,
+      getConnectedHostMap: () => this.getConnectedHostMap(),
+      onOpenTunnelModal: (rule) => this.openTunnelModal(rule),
+      onConnectHost: async (hostId) => {
+        const host = this.hosts.find((h) => h.id === hostId);
+        if (!host) return null;
+        return this.connectToHost(host, { switchToWorkspace: false });
+      },
+      onStatsChanged: (activeTunnels) => this.updateTunnelBadge(activeTunnels),
+      onX11Changed: () => this.updateX11Badge()
+    });
+  }
+
   private updateX11Badge(): void {
     const label = document.getElementById('x11-pill-label');
     const pill = document.getElementById('btn-x11-status');
     const badge = document.getElementById('rail-x11-badge');
     if (label) label.textContent = `X11 · ${this.x11ActiveCount}`;
     pill?.classList.toggle('pulsing', this.x11ActiveCount > 0);
-    if (badge) badge.style.display = this.x11ActiveCount > 0 ? 'block' : 'none';
+    if (badge) badge.style.display = this.x11ActiveCount > 0 || this.activeTunnelCount > 0 ? 'block' : 'none';
     this.updateStatusbar();
   }
 
   private setView(view: 'workspace' | 'vault' | 'tunnels' | 'settings'): void {
+    this.currentView = view;
     document.querySelectorAll('.rail-btn').forEach((b) => b.classList.toggle('active', (b as HTMLElement).dataset.view === view));
     document.querySelectorAll('.view-pane').forEach((p) => p.classList.toggle('active', p.id === `view-${view}`));
     const sb = document.getElementById('host-sidebar');
@@ -625,8 +726,12 @@ class RtermApp {
       this.unlistenSettingsUpdate();
       this.unlistenSettingsUpdate = null;
     }
+    if (view !== 'tunnels' && this.unmountTunnelsView) {
+      this.unmountTunnelsView();
+      this.unmountTunnelsView = null;
+    }
     if (view === 'vault') void renderVaultView(document.getElementById('vault-content')!);
-    if (view === 'tunnels') void renderTunnelsView(document.getElementById('tunnels-content')!, this.hosts, () => this.updateX11Badge());
+    if (view === 'tunnels') this.remountTunnelsView();
     if (view === 'settings') {
       this.unlistenSettingsUpdate?.();
       this.unlistenSettingsUpdate = renderSettingsView(
@@ -806,7 +911,10 @@ class RtermApp {
     });
   }
 
-  private async connectToHost(host: HostConfig): Promise<SessionInfo | null> {
+  private async connectToHost(
+    host: HostConfig,
+    opts?: { switchToWorkspace?: boolean }
+  ): Promise<SessionInfo | null> {
     if (!isTauriRuntime()) {
       showToast('当前为浏览器预览模式，请通过 Tauri 原生窗口连接真实 SSH 主机');
       return null;
@@ -814,6 +922,7 @@ class RtermApp {
     if (this.connectingTargetId !== null) {
       return null;
     }
+    const switchToWorkspace = opts?.switchToWorkspace ?? true;
     this.connectingTargetId = host.id;
 
     let currentSessionId = '';
@@ -865,7 +974,9 @@ class RtermApp {
       this.activeSessionId = info.sessionId;
       this.monitor.setSessionData(info.sessionId, []);
       this.setStatusbarRtt(null);
-      this.setView('workspace');
+      if (switchToWorkspace) {
+        this.setView('workspace');
+      }
       this.renderHosts();
       this.renderTabs();
       this.renderTerminals();
@@ -874,10 +985,26 @@ class RtermApp {
       for (const chunk of earlyChunks) {
         mainTerm.term.write(chunk);
       }
-      mainTerm.term.focus();
+      if (switchToWorkspace) {
+        mainTerm.term.focus();
+      }
 
       await this.syncActiveSessionPanels(info.sessionId, true);
       showToast(`已连接 ${info.hostName}（${info.authUsed}）`);
+
+      // 自动开启该主机配置的「连接时自启」SSH 端口隧道
+      void tunnelsStartAutoForSession(info.sessionId, info.hostId)
+        .then((res) => {
+          if (res.started.length > 0) {
+            showToast(`已自动开启 ${res.started.length} 条 SSH 隧道`);
+          }
+          if (res.failed.length > 0) {
+            showToast(`部分自启隧道失败：${res.failed[0]}`);
+          }
+          void this.refreshTunnelBadge();
+        })
+        .catch(() => {});
+
       return info;
     } catch (e) {
       this.handshakeModal.close();
@@ -1210,7 +1337,7 @@ class RtermApp {
             } else if (tab.kind === 'local') {
               if (tab.connected) void localClose(sid);
             } else {
-              void disconnectSession(sid);
+              void disconnectSession(sid).then(() => this.refreshTunnelBadge());
             }
           }
         }
@@ -1696,6 +1823,7 @@ class RtermApp {
         run: () => void this.connectToSerial(p)
       })),
       { label: '新建 SSH 主机连接', tag: '操作', run: () => this.hostModal.open(null, this.hosts) },
+      { label: '新建 SSH 端口转发隧道', tag: '隧道', run: () => this.openTunnelModal(null) },
       { label: '新建串口终端连接', tag: '串口', run: () => this.serialModal.open(null) },
       { label: '打开密钥与凭据库 (Vault)', tag: '视图', run: () => this.setView('vault') },
       { label: '打开 X11 与端口转发', tag: '视图', run: () => this.setView('tunnels') },
@@ -1751,6 +1879,7 @@ class RtermApp {
         this.setView('settings');
       }
     });
+    document.getElementById('btn-tunnel-status')?.addEventListener('click', () => this.setView('tunnels'));
     document.getElementById('btn-x11-status')?.addEventListener('click', () => this.setView('tunnels'));
     document.getElementById('sb-x11')?.addEventListener('click', () => this.setView('tunnels'));
     document.getElementById('btn-toggle-split')?.addEventListener('click', () => void this.toggleSplit());

@@ -175,8 +175,17 @@ export interface TunnelRule {
   bindPort: number;
   targetHost: string;
   targetPort: number;
+  autoStart?: boolean;
   active: boolean;
   bytesForwarded: number;
+  activeConnections?: number;
+  actualBindPort?: number | null;
+  sessionId?: string | null;
+}
+
+export interface AutoTunnelsResult {
+  started: TunnelRule[];
+  failed: string[];
 }
 
 export interface VaultKeyMeta {

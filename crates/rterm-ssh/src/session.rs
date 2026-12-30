@@ -101,6 +101,7 @@ impl SessionManager {
     {
         let on_event_arc: Arc<dyn Fn(SessionEvent) + Send + Sync> = Arc::new(on_event);
         let session_id = Uuid::new_v4().to_string();
+        let cancel = CancellationToken::new();
 
         let (handle_raw, x11_ctx_arc, x11_channels, remote_forwards, negotiated) = self
             .dial_and_auth(
@@ -112,6 +113,7 @@ impl SessionManager {
                 Arc::clone(&callback),
                 Arc::clone(&on_event_arc),
                 explicit_x11_ctx,
+                cancel.clone(),
             )
             .await?;
 
@@ -140,7 +142,6 @@ impl SessionManager {
         };
 
         let handle_arc = Arc::new(Mutex::new(handle_raw.0));
-        let cancel = CancellationToken::new();
         let metrics_history = Arc::new(Mutex::new(MetricsHistory::default()));
         let mon_interval = Arc::new(AtomicU64::new(host.monitor.interval_secs.max(1)));
         let mon_paused = Arc::new(AtomicBool::new(!host.monitor.enabled));
@@ -201,6 +202,7 @@ impl SessionManager {
         callback: Arc<dyn AuthCallback>,
         on_event: Arc<dyn Fn(SessionEvent) + Send + Sync>,
         explicit_x11_ctx: Option<X11ProxyContext>,
+        session_cancel: CancellationToken,
     ) -> RtermResult<(
         (Handle<RtermSshHandler>, String),
         Arc<RwLock<Option<X11ProxyContext>>>,
@@ -249,6 +251,7 @@ impl SessionManager {
             next_x11_id: Arc::new(AtomicU32::new(1)),
             negotiated: Arc::clone(&negotiated),
             remote_forwards: Arc::clone(&remote_forwards),
+            session_cancel: session_cancel.clone(),
             display_label: format!("localhost:10.{}", host.x11.screen_number),
         };
 
@@ -283,6 +286,7 @@ impl SessionManager {
                 Arc::clone(&callback),
                 Arc::clone(&on_event),
                 None,
+                session_cancel.child_token(),
             ))
             .await?;
 
@@ -534,19 +538,41 @@ impl SessionManager {
         Ok(())
     }
 
-    /// 启用指定端口转发规则（要求对应主机已有活跃 SSH 会话）。
+    /// 启用指定端口转发规则（要求对应主机已有活跃 SSH 会话；若同名规则已运行则先平滑停止旧监听器）。
     pub async fn start_tunnel_rule(&self, rule: TunnelRule) -> RtermResult<TunnelRule> {
+        self.start_tunnel_rule_on_session(rule, None).await
+    }
+
+    /// 在指定会话（或按 `host_id` 匹配的活跃会话）上启用端口转发规则。
+    pub async fn start_tunnel_rule_on_session(
+        &self,
+        rule: TunnelRule,
+        preferred_session_id: Option<&str>,
+    ) -> RtermResult<TunnelRule> {
         let session = {
             let map = self.sessions.read().await;
-            map.values()
-                .find(|s| s.info.host_id == rule.host_id || s.info.session_id == rule.host_id)
-                .cloned()
+            preferred_session_id
+                .and_then(|sid| map.get(sid).cloned())
+                .or_else(|| {
+                    map.values()
+                        .find(|s| s.info.host_id == rule.host_id || s.info.session_id == rule.host_id)
+                        .cloned()
+                })
                 .ok_or_else(|| RtermError::Tunnel("请先连接对应主机后再启动端口转发".to_owned()))?
         };
+
+        // 防止重复启动同一规则导致旧端口监听泄漏
+        if let Some(prev) = self.tunnels.lock().await.remove(&rule.id) {
+            prev.cancel.cancel();
+            tokio::task::yield_now().await;
+        }
+
         let active = start_tunnel(
             rule,
+            session.info.session_id.clone(),
             Arc::clone(&session.handle),
             Arc::clone(&session.remote_forwards),
+            session.cancel.clone(),
         )
         .await?;
         let snap = active.snapshot();
@@ -561,20 +587,39 @@ impl SessionManager {
         }
     }
 
-    /// 返回当前运行中的隧道快照。
-    pub async fn active_tunnel_snapshots(&self) -> Vec<TunnelRule> {
-        self.tunnels
-            .lock()
-            .await
-            .values()
-            .map(ActiveTunnel::snapshot)
-            .collect()
+    /// 停止并清理归属指定 SSH 会话的全部活跃隧道。
+    pub async fn stop_tunnels_for_session(&self, session_id: &str) {
+        let mut guard = self.tunnels.lock().await;
+        let to_remove: Vec<String> = guard
+            .iter()
+            .filter(|(_, t)| t.session_id == session_id || !t.is_active())
+            .map(|(k, _)| k.clone())
+            .collect();
+        for id in to_remove {
+            if let Some(t) = guard.remove(&id) {
+                t.cancel.cancel();
+            }
+        }
     }
 
-    /// 关闭指定 SSH 会话并释放所有子通道与监控任务。
+    /// 查询某条隧道当前是否处于活跃状态。
+    pub async fn is_tunnel_active(&self, rule_id: &str) -> bool {
+        let guard = self.tunnels.lock().await;
+        guard.get(rule_id).is_some_and(ActiveTunnel::is_active)
+    }
+
+    /// 返回当前运行中的隧道快照（并自动清理因会话断开已终止的隧道条目）。
+    pub async fn active_tunnel_snapshots(&self) -> Vec<TunnelRule> {
+        let mut guard = self.tunnels.lock().await;
+        guard.retain(|_, t| t.is_active());
+        guard.values().map(ActiveTunnel::snapshot).collect()
+    }
+
+    /// 关闭指定 SSH 会话并释放所有子通道、端口隧道与监控任务。
     pub async fn disconnect(&self, session_id: &str) -> RtermResult<()> {
         if let Some(session) = self.sessions.write().await.remove(session_id) {
             session.cancel.cancel();
+            self.stop_tunnels_for_session(session_id).await;
             for ch in session.x11_channels.lock().await.values() {
                 ch.cancel.cancel();
             }

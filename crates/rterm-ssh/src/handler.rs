@@ -16,6 +16,8 @@ use tokio::net::TcpStream;
 use tokio::sync::{Mutex, RwLock};
 use tokio_util::sync::CancellationToken;
 
+use crate::tunnels::{ActiveConnGuard, CountingStream};
+
 /// 单个活跃 X11 转发通道内部追踪项。
 pub struct ActiveX11Channel {
     pub stats: X11ChannelStats,
@@ -40,8 +42,18 @@ pub struct NegotiatedAlgorithms {
     pub cipher: String,
 }
 
-/// 远程端口转发映射条目（`bind_port -> (local_target_host, local_target_port)`）。
-pub type RemoteForwardMap = Arc<RwLock<HashMap<u32, (String, u16, Arc<AtomicU64>)>>>;
+/// 远程端口转发目标与实时遥测上下文。
+#[derive(Clone)]
+pub struct RemoteForwardTarget {
+    pub target_host: String,
+    pub target_port: u16,
+    pub bytes: Arc<AtomicU64>,
+    pub active_conns: Arc<AtomicU32>,
+    pub cancel: CancellationToken,
+}
+
+/// 远程端口转发映射条目（`bind_port -> RemoteForwardTarget`）。
+pub type RemoteForwardMap = Arc<RwLock<HashMap<u32, RemoteForwardTarget>>>;
 
 /// `russh::client::Handler` 核心实现。
 pub struct RtermSshHandler {
@@ -57,6 +69,7 @@ pub struct RtermSshHandler {
     pub next_x11_id: Arc<AtomicU32>,
     pub negotiated: Arc<RwLock<NegotiatedAlgorithms>>,
     pub remote_forwards: RemoteForwardMap,
+    pub session_cancel: CancellationToken,
     pub display_label: String,
 }
 
@@ -196,20 +209,30 @@ impl Handler for RtermSshHandler {
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
         let target_opt = self.remote_forwards.read().await.get(&connected_port).cloned();
-        let Some((target_host, target_port, counter)) = target_opt else {
+        let Some(target) = target_opt else {
             reply
                 .reject(ChannelOpenFailure::AdministrativelyProhibited)
                 .await;
             return Ok(());
         };
+        if target.cancel.is_cancelled() {
+            reply
+                .reject(ChannelOpenFailure::AdministrativelyProhibited)
+                .await;
+            return Ok(());
+        }
 
         reply.accept().await;
 
         tokio::spawn(async move {
-            if let Ok(mut local) = TcpStream::connect((target_host.as_str(), target_port)).await {
+            let _guard = ActiveConnGuard::new(Arc::clone(&target.active_conns));
+            if let Ok(local) = TcpStream::connect((target.target_host.as_str(), target.target_port)).await {
+                let _ = local.set_nodelay(true);
+                let mut counting_local = CountingStream::new(local, Arc::clone(&target.bytes));
                 let mut remote = channel.into_stream();
-                if let Ok((a, b)) = tokio::io::copy_bidirectional(&mut remote, &mut local).await {
-                    counter.fetch_add(a + b, Ordering::Relaxed);
+                tokio::select! {
+                    _ = target.cancel.cancelled() => {}
+                    _ = tokio::io::copy_bidirectional(&mut remote, &mut counting_local) => {}
                 }
             }
         });
@@ -220,6 +243,7 @@ impl Handler for RtermSshHandler {
         &mut self,
         reason: russh::client::DisconnectReason<Self::Error>,
     ) -> Result<(), Self::Error> {
+        self.session_cancel.cancel();
         let text = match reason {
             russh::client::DisconnectReason::ReceivedDisconnect(info) => {
                 if info.message.is_empty() {

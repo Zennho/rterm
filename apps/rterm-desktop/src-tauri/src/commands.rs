@@ -17,6 +17,7 @@ use rterm_core::{
 use rterm_local::detect_available_shells;
 use rterm_serial::list_serial_ports;
 use rterm_sftp::{join_remote_path, list_local_dir};
+use rterm_ssh::validate_tunnel_rule;
 use rterm_x11::probe_local_x_servers;
 use serde::Serialize;
 use tauri::ipc::{Channel, InvokeResponseBody};
@@ -794,6 +795,14 @@ pub async fn x11_close_channel(
     state.sessions.close_x11_channel(&session_id, channel_id).await
 }
 
+/// 自动开启主机关联隧道的执行汇总。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutoTunnelsResult {
+    pub started: Vec<TunnelRule>,
+    pub failed: Vec<String>,
+}
+
 #[tauri::command]
 pub async fn tunnels_list(state: State<'_, AppState>) -> RtermResult<Vec<TunnelRule>> {
     let mut rules = state.config.list_tunnels()?;
@@ -802,16 +811,39 @@ pub async fn tunnels_list(state: State<'_, AppState>) -> RtermResult<Vec<TunnelR
         if let Some(a) = active.iter().find(|x| x.id == r.id) {
             r.active = a.active;
             r.bytes_forwarded = a.bytes_forwarded;
+            r.active_connections = a.active_connections;
+            r.actual_bind_port = a.actual_bind_port;
+            r.session_id = a.session_id.clone();
         } else {
             r.active = false;
+            r.bytes_forwarded = 0;
+            r.active_connections = 0;
+            r.actual_bind_port = None;
+            r.session_id = None;
         }
     }
     Ok(rules)
 }
 
 #[tauri::command]
-pub fn tunnels_add(state: State<'_, AppState>, rule: TunnelRule) -> RtermResult<TunnelRule> {
-    state.config.upsert_tunnel(rule)
+pub async fn tunnels_add(state: State<'_, AppState>, mut rule: TunnelRule) -> RtermResult<TunnelRule> {
+    validate_tunnel_rule(&mut rule)?;
+    let was_active = state.sessions.is_tunnel_active(&rule.id).await;
+    let mut persisted = rule.clone();
+    persisted.active = false;
+    persisted.bytes_forwarded = 0;
+    persisted.active_connections = 0;
+    persisted.actual_bind_port = None;
+    persisted.session_id = None;
+
+    let saved = state.config.upsert_tunnel(persisted)?;
+    if was_active {
+        state.sessions.stop_tunnel_rule(&saved.id).await;
+        if let Ok(restarted) = state.sessions.start_tunnel_rule(saved.clone()).await {
+            return Ok(restarted);
+        }
+    }
+    Ok(saved)
 }
 
 #[tauri::command]
@@ -819,6 +851,7 @@ pub async fn tunnels_toggle(
     state: State<'_, AppState>,
     rule_id: String,
     enable: bool,
+    session_id: Option<String>,
 ) -> RtermResult<TunnelRule> {
     let mut rule = state
         .config
@@ -827,14 +860,53 @@ pub async fn tunnels_toggle(
         .find(|r| r.id == rule_id)
         .ok_or_else(|| RtermError::NotFound(format!("未找到隧道规则：{rule_id}")))?;
     if enable {
-        let active = state.sessions.start_tunnel_rule(rule.clone()).await?;
+        let active = state
+            .sessions
+            .start_tunnel_rule_on_session(rule.clone(), session_id.as_deref())
+            .await?;
         rule.active = active.active;
         rule.bytes_forwarded = active.bytes_forwarded;
+        rule.active_connections = active.active_connections;
+        rule.actual_bind_port = active.actual_bind_port;
+        rule.session_id = active.session_id;
     } else {
         state.sessions.stop_tunnel_rule(&rule_id).await;
         rule.active = false;
+        rule.bytes_forwarded = 0;
+        rule.active_connections = 0;
+        rule.actual_bind_port = None;
+        rule.session_id = None;
     }
     Ok(rule)
+}
+
+/// 在刚建立的 SSH 会话上自动启动该主机勾选了 `autoStart` 的全部端口隧道。
+#[tauri::command]
+pub async fn tunnels_start_auto_for_session(
+    state: State<'_, AppState>,
+    session_id: String,
+    host_id: String,
+) -> RtermResult<AutoTunnelsResult> {
+    let rules = state.config.list_tunnels()?;
+    let mut started = Vec::new();
+    let mut failed = Vec::new();
+    for rule in rules {
+        if rule.host_id != host_id || !rule.auto_start {
+            continue;
+        }
+        if state.sessions.is_tunnel_active(&rule.id).await {
+            continue;
+        }
+        match state
+            .sessions
+            .start_tunnel_rule_on_session(rule.clone(), Some(&session_id))
+            .await
+        {
+            Ok(active) => started.push(active),
+            Err(err) => failed.push(format!("{}：{}", rule.name, err)),
+        }
+    }
+    Ok(AutoTunnelsResult { started, failed })
 }
 
 #[tauri::command]

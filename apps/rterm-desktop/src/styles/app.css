@@ -2585,3 +2585,226 @@ button {
 .sftp-root-dot.online {
   background: var(--color-success);
 }
+
+/* ===== SSH 端口隧道工作台与配置弹窗 ===== */
+.tb-btn.tunnel-pill {
+  border-color: color-mix(in oklch, var(--color-primary) 26%, var(--color-line));
+}
+.tb-btn.tunnel-pill .pulse-ring {
+  background: var(--color-success);
+  opacity: 0.45;
+}
+.tb-btn.tunnel-pill.pulsing {
+  border-color: color-mix(in oklch, var(--color-success) 48%, transparent);
+  background: color-mix(in oklch, var(--color-success) 12%, transparent);
+  color: var(--color-text);
+}
+.tb-btn.tunnel-pill.pulsing .pulse-ring {
+  opacity: 1;
+}
+
+.tunnel-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  margin-bottom: 14px;
+}
+.tunnel-kpi-card {
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--color-line);
+  background: var(--color-surface);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.tunnel-kpi-label {
+  font-size: 11px;
+  color: var(--color-muted);
+}
+.tunnel-kpi-val {
+  font-size: 18px;
+  font-weight: 700;
+  color: var(--color-text);
+  font-variant-numeric: tabular-nums;
+}
+.tunnel-kpi-sub {
+  font-size: 11px;
+  color: var(--color-text-secondary);
+}
+
+.tunnel-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.tunnel-filter-chips {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.tunnel-mode-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: var(--radius-sm);
+  font-size: 11px;
+  font-weight: 600;
+  font-family: var(--font-mono);
+}
+.tunnel-mode-badge.local {
+  background: var(--color-primary-soft);
+  color: var(--color-primary);
+}
+.tunnel-mode-badge.remote {
+  background: color-mix(in oklch, var(--color-accent) 16%, transparent);
+  color: var(--color-accent);
+}
+.tunnel-mode-badge.dynamic {
+  background: color-mix(in oklch, var(--color-x11, #a855f7) 16%, transparent);
+  color: var(--color-x11, #a855f7);
+}
+
+.tunnel-host-cell {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+}
+.tunnel-endpoint-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 6px;
+  border-radius: 4px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--color-text);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  cursor: pointer;
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+.tunnel-endpoint-btn:hover {
+  background: var(--color-surface-2);
+  border-color: var(--color-line);
+}
+.tunnel-row-actions {
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 6px;
+}
+
+/* 隧道配置弹窗 */
+.tunnel-modal-card {
+  width: 580px;
+  max-width: calc(100vw - 32px);
+}
+.tunnel-type-cards {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  margin-bottom: 12px;
+}
+.tunnel-type-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--color-line);
+  background: var(--color-surface-2);
+  color: var(--color-text-secondary);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 0.12s ease, background 0.12s ease;
+}
+.tunnel-type-card:hover {
+  border-color: var(--color-line-strong);
+  color: var(--color-text);
+}
+.tunnel-type-card.active {
+  border-color: var(--color-primary);
+  background: var(--color-primary-soft);
+  color: var(--color-text);
+}
+.tunnel-type-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12.5px;
+  font-weight: 600;
+}
+.tunnel-type-card-desc {
+  font-size: 11px;
+  color: var(--color-muted);
+  line-height: 1.35;
+}
+.tunnel-topology {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 12px;
+  margin-bottom: 12px;
+  border-radius: var(--radius-sm);
+  border: 1px dashed var(--color-line-strong);
+  background: color-mix(in oklch, var(--color-bg) 55%, var(--color-surface));
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  overflow-x: auto;
+}
+.tunnel-topo-node {
+  padding: 4px 8px;
+  border-radius: 4px;
+  background: var(--color-surface-2);
+  border: 1px solid var(--color-line);
+  color: var(--color-text);
+  white-space: nowrap;
+}
+.tunnel-topo-node.ssh {
+  border-color: color-mix(in oklch, var(--color-primary) 42%, transparent);
+  background: var(--color-primary-soft);
+  color: var(--color-primary);
+  font-weight: 600;
+}
+.tunnel-topo-arrow {
+  color: var(--color-muted);
+  font-size: 11px;
+  white-space: nowrap;
+}
+.tunnel-presets {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 12px;
+}
+.tunnel-cli-box {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--color-line);
+  background: var(--color-bg);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--color-text-secondary);
+}
+.tunnel-cli-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tunnel-inline-quick {
+  display: flex;
+  gap: 4px;
+  margin-top: 4px;
+}

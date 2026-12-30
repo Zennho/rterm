@@ -341,8 +341,20 @@ pub struct TunnelRule {
     pub bind_port: u16,
     pub target_host: String,
     pub target_port: u16,
+    /// 连接对应 SSH 主机时是否自动启动该隧道。
+    #[serde(default)]
+    pub auto_start: bool,
     pub active: bool,
     pub bytes_forwarded: u64,
+    /// 当前通过该隧道转发的实时活跃连接数。
+    #[serde(default)]
+    pub active_connections: u32,
+    /// 实际监听端口（当 `bind_port == 0` 自动分配端口时用于展示真实端口）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actual_bind_port: Option<u16>,
+    /// 承载该隧道的活跃 SSH 会话 ID（运行态）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
 }
 
 /// Vault 密钥元数据（不包含私钥正文）。

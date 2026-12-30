@@ -313,4 +313,35 @@ mod tests {
         let reopened2 = ConfigStore::open_in_dir(dir.path()).unwrap();
         assert!(reopened2.list_serial_profiles().unwrap().is_empty());
     }
+
+    #[test]
+    fn tunnel_rule_deserializes_legacy_json_and_persists_auto_start() {
+        let legacy = r#"{
+            "id": "tn-legacy",
+            "name": "legacy-forward",
+            "tunnelType": "local",
+            "hostId": "h-1",
+            "bindHost": "127.0.0.1",
+            "bindPort": 8080,
+            "targetHost": "10.0.0.5",
+            "targetPort": 3306,
+            "active": false,
+            "bytesForwarded": 0
+        }"#;
+        let decoded: TunnelRule = serde_json::from_str(legacy).unwrap();
+        assert!(!decoded.auto_start);
+        assert_eq!(decoded.active_connections, 0);
+        assert_eq!(decoded.actual_bind_port, None);
+        assert_eq!(decoded.session_id, None);
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = ConfigStore::open_in_dir(dir.path()).unwrap();
+        let mut with_auto = decoded.clone();
+        with_auto.auto_start = true;
+        store.upsert_tunnel(with_auto).unwrap();
+        let reloaded = ConfigStore::open_in_dir(dir.path()).unwrap();
+        let rules = reloaded.list_tunnels().unwrap();
+        assert_eq!(rules.len(), 1);
+        assert!(rules[0].auto_start);
+    }
 }

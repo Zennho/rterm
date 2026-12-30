@@ -112,7 +112,7 @@
 | **串口终端 (`rterm-serial`)** | 基于 `serialport 4` 自动发现本机串口（macOS 去重 `tty.*` 优先 `cu.*` 与 USB）；支持不断线热切波特率、DTR/RTS 控制、Break 脉冲、本地回显、CR/LF/CRLF 行尾切换、毫秒时间戳 16 字节对照 HEX 接收与底部快捷文本/HEX 发送栏 |
 | **终端搜索** | 基于 `@xterm/addon-search`，覆盖 SSH 主/分屏、串口与本地终端；支持 `⌘F` / `Ctrl+F` 唤起、区分大小写（`Aa`）、全词匹配（`\b`）、正则（`.*`）、匹配计数与 `Enter` / `Shift+Enter` 跳转 |
 | **零侵入性能监控** | 单次合并 POSIX 探针采集 Linux `/proc/stat`、`/proc/meminfo`、`/proc/loadavg`、`/proc/net/dev`、`/proc/diskstats`、`df -Pk`、`ps`；增量差分计算 CPU 总量与多核利用率、内存分段、网络 RX/TX 带宽、磁盘挂载与 Top 进程；支持 `1s / 2s / 5s` 采样、暂停与异常诊断卡片 |
-| **隧道与跳板机** | 支持递归 `ProxyJump`（最大深度 4 防循环）、Local (`-L`)、Remote (`-R`) 与完整 RFC 1928 Dynamic SOCKS5 (`-D`) 代理 |
+| **隧道与跳板机** | 支持递归 `ProxyJump`（最大深度 4 防循环）、Local (`-L`)、Remote (`-R`) 与完整 RFC 1928 Dynamic SOCKS5 (`-D`) 代理；内置可视化隧道配置弹窗（模板、拓扑预览与等效 SSH 命令复制）、实时流量与活跃连接监控、随机端口分配、连接时自启与断线自动回收 |
 
 ### 4. 常用快捷键
 
@@ -206,9 +206,9 @@ rterm/
 
 前往 [GitHub Releases](https://github.com/Zennho/rterm/releases/latest) 下载对应平台安装包：
 
-- **macOS**：`rterm_0.1.7_aarch64.dmg`（Apple Silicon） / `rterm_0.1.7_x64.dmg`（Intel），打开并拖入 `Applications`。
-- **Linux (`x86_64`)**：`rterm_0.1.7_amd64.AppImage` / `rterm_0.1.7_amd64.deb` / `rterm-0.1.7-1.x86_64.rpm`。
-- **Windows (`x86_64`)**：`rterm_0.1.7_x64-setup.exe`（NSIS） / `rterm_0.1.7_x64_en-US.msi`。
+- **macOS**：`rterm_0.1.8_aarch64.dmg`（Apple Silicon） / `rterm_0.1.8_x64.dmg`（Intel），打开并拖入 `Applications`。
+- **Linux (`x86_64`)**：`rterm_0.1.8_amd64.AppImage` / `rterm_0.1.8_amd64.deb` / `rterm-0.1.8-1.x86_64.rpm`。
+- **Windows (`x86_64`)**：`rterm_0.1.8_x64-setup.exe`（NSIS） / `rterm_0.1.8_x64_en-US.msi`。
 - **应用内自动更新**：从 `v0.1.1` 起内置基于 GitHub Releases（`latest.json` + Minisign 签名校验）的自动检查与后台静默下载，下载就绪后点击顶栏胶囊即可重启升级。
 - **注意（从 ≤ `v0.1.2` 升级）**：`v0.1.3` 起凭据存储由系统钥匙串切换为本地 AES-256-GCM 加密文件（免系统弹窗），首次从旧版升级需重新输入一次密码；后续版本升级将自动保留。
 - **SHA256 校验**：

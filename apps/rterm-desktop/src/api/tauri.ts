@@ -4,6 +4,7 @@ import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow';
 import type {
   AgentKeySummary,
   AppSettings,
+  AutoTunnelsResult,
   ChallengeAnswer,
   DirListing,
   DirTransferSummary,
@@ -306,8 +307,24 @@ export async function tunnelsAdd(rule: TunnelRule): Promise<TunnelRule> {
   return invoke<TunnelRule>('tunnels_add', { rule });
 }
 
-export async function tunnelsToggle(ruleId: string, enable: boolean): Promise<TunnelRule> {
-  return invoke<TunnelRule>('tunnels_toggle', { ruleId, enable });
+export async function tunnelsToggle(
+  ruleId: string,
+  enable: boolean,
+  sessionId?: string | null
+): Promise<TunnelRule> {
+  return invoke<TunnelRule>('tunnels_toggle', {
+    ruleId,
+    enable,
+    sessionId: sessionId ?? null
+  });
+}
+
+export async function tunnelsStartAutoForSession(
+  sessionId: string,
+  hostId: string
+): Promise<AutoTunnelsResult> {
+  if (!isTauriRuntime()) return { started: [], failed: [] };
+  return invoke<AutoTunnelsResult>('tunnels_start_auto_for_session', { sessionId, hostId });
 }
 
 export async function tunnelsRemove(ruleId: string): Promise<void> {
